@@ -1,0 +1,192 @@
+---
+title: "test_package_ine_atlas"
+format: html
+---
+
+This script tests the ineAtlas package made by Pablo García Guzmán that creates functions to download Atlas but also census tables in one click : https://pablogguz.github.io/ineAtlas.data/
+
+### 1. First in this script I extract ARDH data for 2015-2024 and save it in the S3 thus replacing the previous databases that I had constructed through API request. This method is much faster and creates more readable databases. I have checked (27/11) that databases extracted from my method (API extraction) have the same number as the ones from the ineAtlas package that we use here 
+
+### 2. Then we use the geometry download functionality to assess how common is the change of geometry of the censal sections between two periods 
+
+## I. ARDH extraction
+
+```{r}
+# install.packages("ineAtlas")
+
+library(sf)
+library(ineAtlas)
+library(geos) 
+
+```
+
+```{r}
+
+inc  <- get_atlas("income", "municipality", cache_dir = "~/work/UGR/adrh_cache")
+demo <- get_atlas("demographics", "district",  cache_dir = "~/work/UGR/adrh_cache")
+gini <- get_atlas("gini_p80p20", "municipality", cache_dir = "~/work/UGR/adrh_cache")
+```
+
+```{r}
+demo_test <- demo %>% filter(year %in% c("2016", "2017", "2018", "2019", "2020", "2021", "2022", "2023"))
+```
+
+```{r}
+
+geo_2025 <- get_tract_geom(2025, cache_dir = "~/work/UGR/adrh_cache")
+geo_2016 <- get_tract_geom(2016, cache_dir = "~/work/UGR/adrh_cache")
+st_crs(geo)                      # vérifier le CRS
+nchar(geo$tract_code[1:5])       # 10 chiffres attendus : CPRO(2)+CMUN(3)+dist(2)+secc(3)
+
+```
+
+```{r}
+#| echo: false 
+
+# --- Paramètres --------------------------------------------------------------
+annee_avant  <- 2016   # <- choisis tes deux années ici
+annee_apres  <- 2025
+
+crs_metrique <- 25830   # projection en mètres (LAEA Europe). Adapte si besoin (ex. 25830)
+tol_m        <- 10     # tolérance (m) : les liserés plus fins que 2 x tol_m sont ignorés
+
+lib_avant <- as.character(annee_avant)
+lib_apres <- as.character(annee_apres)
+
+# --- 0. Préparation ----------------------------------------------------------
+prep <- function(x) {
+  x |>
+    st_make_valid() |>
+    st_transform(crs_metrique) |>
+    mutate(tract_code = as.character(tract_code))
+}
+g_avant <- prep(get(paste0("geo_", annee_avant)))
+g_apres <- prep(get(paste0("geo_", annee_apres)))
+
+# Vérifie que tract_code est bien un identifiant unique dans chaque année
+#cat("Doublons", lib_avant, ":", sum(duplicated(g_avant$tract_code)), "\n")
+#cat("Doublons", lib_apres, ":", sum(duplicated(g_apres$tract_code)), "\n")
+# S'il y en a, les fusionner d'abord :
+# g_avant <- g_avant |> group_by(tract_code, municipality, province) |> summarise(.groups = "drop")
+
+# Normalisation des noms (pour ignorer accents / casse / espaces)
+norm <- function(x) toupper(trimws(iconv(x, to = "ASCII//TRANSLIT")))
+
+# --- 1. Tracts présents / disparus / nouveaux --------------------------------
+codes_avant <- g_avant$tract_code
+codes_apres <- g_apres$tract_code
+communs     <- intersect(codes_avant, codes_apres)
+
+disparus <- setdiff(codes_avant, codes_apres)   # existaient avant, plus après
+nouveaux <- setdiff(codes_apres, codes_avant)   # apparus après
+
+# --- 2. Changements de nom (tracts communs) ----------------------------------
+i_av <- match(communs, g_avant$tract_code)
+i_ap <- match(communs, g_apres$tract_code)
+
+comp <- tibble(
+  annee_avant = annee_avant,
+  annee_apres = annee_apres,
+  tract_code  = communs,
+  mun_avant   = g_avant$municipality[i_av], mun_apres  = g_apres$municipality[i_ap],
+  prov_avant  = g_avant$province[i_av],     prov_apres = g_apres$province[i_ap]
+) |>
+  mutate(
+    chg_mun_brut  = mun_avant  != mun_apres,              # n'importe quelle différence
+    chg_prov_brut = prov_avant != prov_apres,
+    chg_mun       = norm(mun_avant)  != norm(mun_apres),  # vraie différence (hors accents/casse)
+    chg_prov      = norm(prov_avant) != norm(prov_apres),
+    chg_nom       = chg_mun | chg_prov
+  )
+
+# --- 3. Changements de géométrie (tracts communs) ----------------------------
+a <- as_geos_geometry(st_geometry(g_avant)[i_av])
+b <- as_geos_geometry(st_geometry(g_apres)[i_ap])
+
+aire_avant <- geos_area(a)
+aire_apres <- geos_area(b)
+
+diff_sym          <- geos_sym_difference(a, b)                # zones gagnées + perdues
+aire_diff         <- geos_area(diff_sym)                      # en m²
+# Érosion de tol_m mètres : supprime les liserés fins (bruit de tracé, petits décalages)
+aire_diff_robuste <- geos_area(geos_buffer(diff_sym, -tol_m))
+
+comp <- comp |>
+  mutate(
+    aire_avant_km2       = aire_avant / 1e6,
+    aire_apres_km2       = aire_apres / 1e6,
+    var_aire             = (aire_apres - aire_avant) / aire_avant,
+    aire_diff_m2         = aire_diff,
+    aire_diff_robuste_m2 = aire_diff_robuste,
+    # Changement "réel" : il reste de la surface modifiée une fois les liserés supprimés
+    chg_geom             = aire_diff_robuste > 1,
+    type_changement = case_when(
+      chg_nom & chg_geom ~ "nom + géométrie",
+      chg_nom            ~ "nom seulement",
+      chg_geom           ~ "géométrie seulement",
+      TRUE               ~ "aucun changement"
+    )
+  )
+
+# --- 4. Synthèse -------------------------------------------------------------
+n_avant <- length(codes_avant)
+
+synthese <- tibble(
+  indicateur = c(paste("Tracts", lib_avant), paste("Tracts", lib_apres),
+                 paste("Disparus (code absent en", lib_apres, ")"),
+                 paste("Nouveaux (code absent en", lib_avant, ")"),
+                 "Communs aux deux années",
+                 "  dont changement de municipalité", "  dont changement de province",
+                 "  dont changement de géométrie",
+                 "  dont nom ET géométrie"),
+  n = c(n_avant, length(codes_apres), length(disparus), length(nouveaux), length(communs),
+        sum(comp$chg_mun), sum(comp$chg_prov), sum(comp$chg_geom),
+        sum(comp$chg_nom & comp$chg_geom))
+) |>
+  mutate(part_vs_avant = round(100 * n / n_avant, 2))
+
+cat("\n=== Comparaison", lib_avant, "->", lib_apres, "===\n")
+print(synthese)
+
+# Répartition des types de changement parmi les tracts communs
+comp |> count(type_changement) |> mutate(part = round(100 * n / sum(n), 2)) |> print()
+
+# Par province (année de départ)
+par_province <- comp |>
+  group_by(prov_avant) |>
+  summarise(n_tracts     = n(),
+            pct_chg_nom  = round(100 * mean(chg_nom), 2),
+            pct_chg_geom = round(100 * mean(chg_geom), 2),
+            .groups = "drop") |>
+  arrange(desc(pct_chg_geom))
+print(par_province)
+
+# Ampleur des changements de géométrie : surface modifiée (après érosion), en m²
+#print(quantile(comp$aire_diff_robuste_m2[comp$chg_geom], c(.1, .25, .5, .75, .9, .99)))
+
+cat("Changements purement typographiques de municipalité :",
+    sum(comp$chg_mun_brut & !comp$chg_mun), "\n")
+
+# --- 5. (Optionnel) Où sont passés les tracts disparus ? ---------------------
+# Table de passage avant -> après par recouvrement spatial
+passage <- st_intersection(
+  g_avant |> filter(tract_code %in% disparus) |> select(code_avant = tract_code),
+  g_apres |> select(code_apres = tract_code)
+) |>
+  mutate(aire_m2 = as.numeric(st_area(geom))) |>
+  st_drop_geometry() |>
+  group_by(code_avant) |>
+  mutate(part_du_tract_avant = aire_m2 / sum(aire_m2)) |>
+  filter(part_du_tract_avant > 0.01) |>        # ignore les micro-recouvrements
+  arrange(code_avant, desc(part_du_tract_avant)) |>
+  ungroup()
+
+# Nombre de tracts "après" qui recouvrent chaque tract disparu
+# (1 = recodage simple, >1 = scission)
+passage |> count(code_avant, name = "n_tracts_apres") |> count(n_tracts_apres) |> print()
+
+# --- 6. Export / visualisation rapide ----------------------------------------
+# write.csv(comp, paste0("comparaison_tracts_", lib_avant, "_", lib_apres, ".csv"), row.names = FALSE)
+# plot(g_avant[g_avant$tract_code %in% comp$tract_code[comp$chg_geom], "geom"])
+
+```

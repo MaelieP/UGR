@@ -461,8 +461,8 @@ ccaa_sem <- d |>
 d |> mutate(PROV = str_pad(as.character(PROV), 2, pad = "0")) |>
   anti_join(ccaa_prov, by = "PROV") |> distinct(PROV)
 
-# --- Indices base 100 = ago. 2022 -------------------------------------------
-base <- as.Date("2022-08-01")
+# --- Indices base 100 = ago. 2020 -------------------------------------------
+base <- as.Date("2020-08-01")
 
 ccaa_ind <- ccaa_sem |>
   filter(date >= base) |>
@@ -486,7 +486,7 @@ ggplot(ccaa_ind, aes(date, indice, colour = serie)) +
                       name = NULL) +
   scale_x_date(date_breaks = "1 year", date_labels = "%Y") +
   labs(title    = "Viviendas turísticas y alquiler por comunidad autónoma",
-       subtitle = "Índice, ago. 2022 = 100. Alquiler: media ponderada por el stock de anuncios, en euros constantes de 2026",
+       subtitle = "Índice, ago. 2020 = 100. Alquiler: media ponderada por el stock de anuncios, en euros constantes de 2026",
        x = NULL, y = NULL,
        caption  = "Línea punteada: cambio de los meses de referencia de la estadística de viviendas turísticas (feb./ago. → may./nov.).\nFuente: INE; idealista") +
   theme_minimal(base_size = 10) +
@@ -551,10 +551,10 @@ cor_tab <- function(ev, label) {
   )
 }
 
-ev_a <- evol_paire(d, "2022M08", "2024M08")
+ev_a <- evol_paire(d, "2021M08", "2024M08")
 ev_b <- evol_paire(d, "2025M05", "2026M05")
 
-resultats <- bind_rows(cor_tab(ev_a, "ago. 2022 → ago. 2024"),
+resultats <- bind_rows(cor_tab(ev_a, "ago. 2021 → ago. 2024"),
                        cor_tab(ev_b, "may. 2025 → may. 2026"))
 
 resultats |> mutate(across(c(rho, rho_intra_prov), ~ round(.x, 3)))
@@ -563,12 +563,12 @@ resultats |> mutate(across(c(rho, rho_intra_prov), ~ round(.x, 3)))
 #| echo: false 
 
 # --- 1. Variables -------------------------------------------------------------
-ev_a <- evol_paire(d, "2022M08", "2024M08", min_stock = 10)
+ev_a <- evol_paire(d, "2021M08", "2024M08", min_stock = 10)
 
 etiquetas <- c(
-  pct_0  = "% VT (nivel 2022)",
-  rent_0 = "Alquiler (nivel 2022)",
-  sale_0 = "Venta (nivel 2022)",
+  pct_0  = "% VT (nivel 2021)",
+  rent_0 = "Alquiler (nivel 2021)",
+  sale_0 = "Venta (nivel 2021)",
   d_pct  = "Δ % VT (puntos)",
   d_rent = "Δ alquiler (%)",
   d_sale = "Δ venta (%)"
@@ -602,7 +602,7 @@ ggplot(cor_long, aes(v2, v1, fill = rho)) +
                        name = "ρ de Spearman") +
   scale_y_discrete(limits = rev) +
   labs(title = "Correlaciones entre intensidad turística y precios por distrito",
-       subtitle = "Niveles en ago. 2022 y variaciones ago. 2022 – ago. 2024 (precios en euros constantes)",
+       subtitle = "Niveles en ago. 2021 y variaciones ago. 2021 – ago. 2024 (precios en euros constantes)",
        x = NULL, y = NULL,
        caption = "Distritos con al menos 10 anuncios en ambas fechas para las variaciones de precio.\nFuente: INE; idealista") +
   theme_minimal(base_size = 11) +

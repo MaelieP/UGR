@@ -280,7 +280,7 @@ CH[, `:=`(d_anos = anos_compra_2023 - anos_compra_2016,
 CH[order(-d_anos)][1:20, .(DISTRITO, CPRO, CMUN, anos_compra_2016, anos_compra_2023, d_anos)]
 ```
 
-/!\\ préciser que la location est présente dans bcp moins de districts puisque c'est un phénomène essentiellement urbain ajouté à ça le fait que ce soit sur idealista (je pense que qqn l'évoque dans l'un des articles).
+/!\ préciser que la location est présente dans bcp moins de districts puisque c'est un phénomène essentiellement urbain ajouté à ça le fait que ce soit sur idealista (je pense que qqn l'évoque dans l'un des articles).
 
 Carte
 
