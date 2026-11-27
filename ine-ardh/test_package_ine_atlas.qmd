@@ -5,9 +5,9 @@ format: html
 
 This script tests the ineAtlas package made by Pablo García Guzmán that creates functions to download Atlas but also census tables in one click : https://pablogguz.github.io/ineAtlas.data/
 
-### 1. First in this script I extract ARDH data for 2015-2024 and save it in the S3 thus replacing the previous databases that I had constructed through API request. This method is much faster and creates more readable databases. I have checked (27/11) that databases extracted from my method (API extraction) have the same number as the ones from the ineAtlas package that we use here 
+### 1. First in this script I extract ARDH data for 2015-2024 and save it in the S3 thus replacing the previous databases that I had constructed through API request. This method is much faster and creates more readable databases. I have checked (27/11) that databases extracted from my method (API extraction) have the same number as the ones from the ineAtlas package that we use here
 
-### 2. Then we use the geometry download functionality to assess how common is the change of geometry of the censal sections between two periods 
+### 2. Then we use the geometry download functionality to assess how common is the change of geometry of the censal sections between two periods
 
 ## I. ARDH extraction
 
