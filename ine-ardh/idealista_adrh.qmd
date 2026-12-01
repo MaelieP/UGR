@@ -1,0 +1,249 @@
+---
+title: "Income and housing prices by district: ADRH × Idealista"
+subtitle: "Exploratory analysis of adrh_idealista_district_year"
+format:
+  pdf:
+    toc: false
+    number-sections: false
+    colorlinks: true
+    fig-width: 7
+    fig-height: 4.5
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+This quarto aims to conduct analyses at the district level comparing socio-demographic characteristics in districts to the housing prices in the district.
+
+The documentation to the ADRH of the INE is availble [here](#0)
+
+```{r}
+#| label: setup
+#| include: false
+library(data.table); library(arrow); library(knitr); library(kableExtra); library(ggplot2)
+ 
+# ---- Parameters -------------------------------------------------------------
+bkt     <- s3_bucket("mperier", endpoint_override = Sys.getenv("AWS_S3_ENDPOINT"))
+IN_PATH <- "ine_adrh/adrh_idealista_district_year.parquet"
+ 
+YEARS    <- 2015:2024   # years covered by both sources (ADRH)
+REF_YEAR <- 2023L       # reference year for cross-sectional statistics
+MIN_Q    <- 2L          # Idealista: min. quarters with a price in the year
+MIN_ADS  <- 6L          # Idealista: min. ads in the year (sum of quarterly stocks)
+ 
+# CPI: INE table 50934, general index, annual average (base 2025 = 100), same as 09_idealista.R
+IPC_IDX <- c(`2012` = 78.298, `2013` = 79.401, `2014` = 79.281, `2015` = 78.885,
+             `2016` = 78.725, `2017` = 80.265, `2018` = 81.609, `2019` = 82.180,
+             `2020` = 81.915, `2021` = 84.448, `2022` = 91.534, `2023` = 94.768,
+             `2024` = 97.397, `2025` = 100.000)
+ 
+INC_VARS <- c("net_income_pc", "net_income_hh", "net_income_equiv", "median_income_equiv",
+              "gross_income_pc", "gross_income_hh")
+SRC_VARS <- c("wage", "pension", "unemp_benefit", "other_benefits", "other_income")
+DEM_VARS <- c("population", "mean_age", "pct_under18", "pct_over65", "mean_hh_size",
+              "pct_single_hh", "pct_spanish")
+INEQ_VARS <- c("gini", "p80p20")
+IDL_VARS  <- c("idl_sale", "idl_rent", "idl_ptr")
+ 
+FMT <- list(big.mark = ",")
+COL <- "#2C5F8A"
+SRC_NOTE <- "Sources: INE, Atlas de Distribución de Renta de los Hogares (via ineAtlas); Idealista; own calculations."
+ 
+# ---- Weighted helpers -------------------------------------------------------
+wq <- function(x, w, p) {                          # weighted quantiles (vector p)
+  ok <- !is.na(x) & !is.na(w) & w > 0
+  if (!any(ok)) return(rep(NA_real_, length(p)))
+  o <- order(x[ok]); xs <- x[ok][o]; cw <- cumsum(w[ok][o]) / sum(w[ok])
+  vapply(p, function(pp) xs[which(cw >= pp)[1L]], numeric(1))
+}
+wmean <- function(x, w) { ok <- !is.na(x) & !is.na(w) & w > 0
+  if (any(ok)) sum(x[ok] * w[ok]) / sum(w[ok]) else NA_real_ }
+wsd <- function(x, w) { ok <- !is.na(x) & !is.na(w) & w > 0
+  if (sum(ok) < 2) return(NA_real_)
+  m <- sum(x[ok] * w[ok]) / sum(w[ok]); sqrt(sum(w[ok] * (x[ok] - m)^2) / sum(w[ok])) }
+```
+
+```{r}
+#| label: load-prepare
+#| include: false
+M <- as.data.table(read_parquet(bkt$path(IN_PATH)))
+ 
+# Districts present in ADRH, years of interest
+D <- M[in_adrh == TRUE & year %in% YEARS]
+ 
+# Nominal national mean (before deflation) -> consistency check vs INE
+nom_chk <- D[!is.na(net_income_pc) & !is.na(population),
+             .(net_pc_nominal = sum(net_income_pc * population) / sum(population)), by = year]
+ 
+# 1. Idealista reliability thresholds (prices set to NA, rows kept)
+D[idl_nq_sale < MIN_Q | idl_n_sale < MIN_ADS, idl_sale := NA_real_]
+D[idl_nq_rent < MIN_Q | idl_n_rent < MIN_ADS, idl_rent := NA_real_]
+D[, idl_ptr := idl_sale / (12 * idl_rent)]
+ 
+# 2. Deflate ADRH incomes: current euros -> 2023 euros
+stopifnot(all(as.character(unique(D$year)) %in% names(IPC_IDX)))
+INC_VARS <- intersect(INC_VARS, names(D))
+D[, f23 := IPC_IDX[["2023"]] / IPC_IDX[as.character(year)]]
+D[, (INC_VARS) := lapply(.SD, function(x) x * f23), .SDcols = INC_VARS]
+ 
+# 3. Derived variables
+D[, households := population / mean_hh_size]
+D[, n_dist_mun := uniqueN(dist), by = .(mun, year)]     # >1 = municipality split into districts
+ 
+DR <- D[year == REF_YEAR]                                # cross-section of the reference year                        
+```
+
+# Data
+
+The base combines, at the district × year level, the INE *Atlas de Distribución de Renta de los Hogares* (ADRH, `r min(YEARS)`–`r max(YEARS)`) and Idealista asking prices (sale and rent). It contains `r format(D[, uniqueN(dist)], big.mark = ",")` districts. Unless stated otherwise:
+
+- incomes are deflated to **2023 euros** with the INE CPI (table 50934); in the source file they are in current euros;
+- Idealista prices are in 2023 euros, and are set to missing when the district has fewer than `r MIN_Q` quarters with a price or fewer than `r MIN_ADS` ads in the year;
+- statistics are weighted by district population.
+
+## Variable dictionary
+
+```{r}
+#| label: tbl-dict
+#| tbl-cap: "Variables in adrh_idealista_district_year"
+S_MET <- "INE, ADRH methodology"
+S_MD  <- "INE, ADRH metadata"
+S_IDL <- "Own (idealista.R)"
+S_OWN <- "Own (merge_idealista_adrh)"
+S_PKG <- "ineAtlas"
+ 
+DICT <- rbindlist(list(
+  list("dist", "Identifier", "District code (CPRO 2 + CMUN 3 + district 2), merge key", "–", S_OWN),
+  list("year", "Identifier", "Reference year of income (ADRH) / of prices (Idealista)", "–", S_OWN),
+  list("prov, mun", "Identifier", "Province and municipality codes derived from dist", "–", S_OWN),
+  list("in_adrh, in_idl", "Identifier", "Row present in ADRH / in Idealista", "logical", S_OWN),
+  list("idl_code_known", "Identifier", "District code appears in Idealista in at least one year", "logical", S_OWN),
+  list("mun_code, mun_name, prov_code, prov_name, district_code", "Identifier",
+       "Codes and names as delivered by ineAtlas", "–", S_PKG),
+  list("net_income_pc", "Income", "Mean net income per person (household net income / members)", "EUR", S_MD),
+  list("net_income_hh", "Income", "Mean net income per household", "EUR", S_MET),
+  list("net_income_equiv", "Income", "Mean net income per consumption unit (modified OECD scale: 1 / 0.5 / 0.3)", "EUR", S_MET),
+  list("median_income_equiv", "Income", "Median net income per consumption unit", "EUR", S_MET),
+  list("gross_income_pc", "Income", "Mean gross income per person (before taxes and contributions)", "EUR", S_MET),
+  list("gross_income_hh", "Income", "Mean gross income per household", "EUR", S_MET),
+  list("wage, pension, unemp_benefit, other_benefits, other_income", "Income sources",
+       "Share of gross income by source (wages, pensions, unemployment benefits, other benefits, other income)", "% of gross income", S_MET),
+  list("population", "Demography", "Total population (Censo Anual de Población), 1 January of year + 1", "persons", S_MET),
+  list("mean_age", "Demography", "Mean age", "years", S_MET),
+  list("pct_under18, pct_over65", "Demography", "Share of population under 18 / aged 65 or more", "%", S_MET),
+  list("mean_hh_size", "Demography", "Mean household size", "persons", S_MET),
+  list("pct_single_hh", "Demography", "Share of one-person households", "%", S_MET),
+  list("pct_spanish", "Demography", "Share of population with Spanish nationality", "%", S_MET),
+  list("gini", "Inequality", "Gini index of income per consumption unit (top/bottom 1.5% recoded); districts with 100+ residents", "0–100", S_MET),
+  list("p80p20", "Inequality", "Ratio P80 / P20 of income per consumption unit; districts with 100+ residents", "ratio", S_MET),
+  list("idl_sale, idl_rent", "Idealista", "Mean asking price for sale (EUR/m2) / rent (EUR/m2/month): stock-weighted mean of sections, simple mean of quarters", "2023 EUR", S_IDL),
+  list("idl_ptr", "Idealista", "Price-to-rent ratio: idl_sale / (12 × idl_rent)", "years", S_IDL),
+  list("idl_n_sale, idl_n_rent", "Idealista", "Number of ads in the year (sum of quarterly stocks)", "ads", S_IDL),
+  list("idl_nq_sale, idl_nq_rent", "Idealista", "Quarters with a price in the year (0–4)", "quarters", S_IDL),
+  list("idl_n_sec", "Idealista", "Number of census sections with data in the district", "sections", S_IDL),
+  list("idl_*_l1", "Idealista", "Same variables in year t − 1 (district level)", "–", S_IDL)
+))
+setnames(DICT, c("Variable", "Group", "Definition", "Unit", "Source"))
+ 
+kbl(DICT, booktabs = TRUE, longtable = TRUE) |>
+  column_spec(1, width = "3.6cm", monospace = TRUE) |>
+  column_spec(3, width = "6.4cm") |>
+  footnote(general = c(
+    "INE, ADRH methodology: https://ine.es/metodologia/metodologia_adrh.pdf",
+    "INE, ADRH metadata: https://ine.es/dynt3/metadatos/es/RespuestaDatos.html?oper=353",
+    "The mapping between ineAtlas column names and INE indicators is inferred from the names (no ineAtlas dictionary found)."),
+    general_title = "", threeparttable = TRUE) |>
+  kable_styling(latex_options = c("repeat_header", "hold_position"), font_size = 7)
+```
+
+# Missing values and coverage
+
+```{r}
+#| label: fig-na
+#| fig-cap: "Share of districts with a missing value, by variable and year (%)"
+#| fig-height: 6
+VARS_NA <- c(INC_VARS, SRC_VARS, DEM_VARS, INEQ_VARS, IDL_VARS)
+NA_L <- melt(D[, lapply(.SD, function(x) 100 * mean(is.na(x))), by = year, .SDcols = VARS_NA],
+             id.vars = "year", variable.name = "variable", value.name = "pct_na")
+NA_L[, variable := factor(variable, levels = rev(VARS_NA))]
+ 
+ggplot(NA_L, aes(factor(year), variable, fill = pct_na)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = round(pct_na)), size = 2.4) +
+  scale_fill_gradient(low = "white", high = "#B5442C", limits = c(0, 100), name = "% NA") +
+  labs(x = NULL, y = NULL, caption = SRC_NOTE) +
+  theme_minimal(base_size = 9) + theme(panel.grid = element_blank())
+```
+
+Explaining the NA percentages :
+
+[Documentation](https://www.ine.es/GS_FILES/DocTrabajo/art_doctr122024.pdf) and [here for after 2023](https://www.ine.es/metodologia/metodologia_adrh.pdf)
+
+- Until 2019 (included), INE did not publish any information for municipios under 100 inhabitants in order to keep confidentiality (section 2 p.4)
+- From 2020 onwards, in districts under 100 ppl, person and hh net and brut income are replaced by those of the municipality. If the municipality is also under 100, then the income variables are a mean of all the under 100 ppl municipalities in the same province !
+- From 2020 onwards, demographic variables are published for districts regardless of their nmb of inhabitants (which explains the sudden fall in NA %)
+- Inequality variables (gini etc.) are only mentionned for districts over 100
+For the idealista variables, it just represents the proportion of districts in which there were no idealista ads 
+
+```{r}
+#| label: tbl-coverage
+#| tbl-cap: "Idealista coverage of ADRH districts, by year"
+COV <- D[, .(districts = .N,
+             sh_dist_sale = 100 * mean(!is.na(idl_sale)),
+             sh_dist_rent = 100 * mean(!is.na(idl_rent)),
+             sh_pop_sale  = 100 * sum(population[!is.na(idl_sale)], na.rm = TRUE) / sum(population, na.rm = TRUE),
+             sh_pop_rent  = 100 * sum(population[!is.na(idl_rent)], na.rm = TRUE) / sum(population, na.rm = TRUE)),
+         by = year][order(year)]
+ 
+kbl(COV, booktabs = TRUE, digits = c(0, 0, 1, 1, 1, 1), format.args = FMT,
+    col.names = c("Year", "Districts", "Sale", "Rent", "Sale", "Rent")) |>
+  add_header_above(c(" " = 2, "% of districts" = 2, "% of population" = 2)) |>
+  footnote(general = paste0("A district has a price if it has at least ", MIN_Q,
+                            " quarters with a price and ", MIN_ADS, " ads in the year."),
+           general_title = "", threeparttable = TRUE) |>
+  kable_styling(latex_options = "hold_position", font_size = 9)
+```
+
+# Univariate descriptive statistics
+
+```{r}
+#| label: desc-fun
+#| include: false
+# Weighted descriptive table for any set of variables
+desc_table <- function(dt, vars, w = "population") {
+  ww <- if (is.null(w)) rep(1, nrow(dt)) else dt[[w]]
+  rbindlist(lapply(vars, function(v) {
+    x <- dt[[v]]; q <- wq(x, ww, c(.1, .5, .9))
+    data.table(variable = v, N = sum(!is.na(x) & !is.na(ww)), mean = wmean(x, ww), sd = wsd(x, ww),
+               p10 = q[1], p50 = q[2], p90 = q[3])
+  }))
+}
+DESC_VARS <- c("net_income_pc", "net_income_equiv", "median_income_equiv", "gross_income_pc",
+               "gini", "p80p20", DEM_VARS, IDL_VARS)
+```
+
+```{r}
+#| label: fig-evol
+#| fig-cap: "Population-weighted median across districts, index 2015 = 100 (2023 euros)"
+EVOL_VARS <- c("median_income_equiv", "net_income_pc", "idl_sale", "idl_rent")
+EV <- melt(D[, lapply(.SD, function(x) wq(x, population, .5)), by = year, .SDcols = EVOL_VARS],
+           id.vars = "year", variable.name = "variable", value.name = "median")
+EV[, index := 100 * median / median[year == min(YEARS)], by = variable]
+ 
+ggplot(EV, aes(year, index, colour = variable)) +
+  geom_hline(yintercept = 100, colour = "grey60", linewidth = 0.3) +
+  geom_line(linewidth = 0.8) + geom_point(size = 1.2) +
+  scale_x_continuous(breaks = YEARS) +
+  labs(x = NULL, y = paste0("Index (", min(YEARS), " = 100)"), colour = NULL,
+       caption = paste("Idealista prices: districts above the reliability thresholds only.", SRC_NOTE, sep = "\n")) +
+  theme_minimal(base_size = 9) + theme(legend.position = "bottom")
+```
+CORRÉLATION 
+```{r}
+
+
+
+```
+
+Ajouter la géométrie à chaque district X année ? et documenter l'évo ? si oui bien rappeler que idealista est basé sur les géo de 2011
