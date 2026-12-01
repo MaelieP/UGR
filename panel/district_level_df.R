@@ -105,7 +105,7 @@ cat("Part des districts-années sous", MIN_OBS, "observations :", D[, mean(small
 
 # ---- 4. Idealista -----------------------------------------------------------
 IDY <- load_idealista(bkt)
-join_idealista(D, IDY, dist_col = "DISTRITO")   # idl_* : district, sinon commune
+join_idealista(D, IDY, dist_col = "DISTRITO", min_q = 2, min_ads = 6)   # idl_* : district uniquement, €2023
 
 # Stocks d'annonces au niveau district (pour juger de la précision des prix)
 D[IDY[geo_level == "dist"], on = .(DISTRITO = geo_code, year),
@@ -113,8 +113,11 @@ D[IDY[geo_level == "dist"], on = .(DISTRITO = geo_code, year),
 
 # ---- 5. Contrôles et sauvegarde ---------------------------------------------
 print(D[, .(n_dist = .N, pop_M = sum(pop_w) / 1e6, med_n_obs = median(n_obs),
-            sh_small = mean(small), sh_sale_dist = mean(idl_geo_sale %in% "dist"),
-            sh_rent_dist = mean(idl_geo_rent %in% "dist")), by = year][order(year)])
+            sh_small = mean(small),
+            sh_sale  = mean(!is.na(idl_sale)),                          # districts avec un prix de vente
+            sh_rent  = mean(!is.na(idl_rent)),
+            sh_pop_sale = sum(pop_w[!is.na(idl_sale)]) / sum(pop_w)),   # même chose, pondéré par la population
+        by = year][order(year)])
 
 setcolorder(D, c("DISTRITO", "year", "CCAA", "CPRO", "CMUN", "mun"))
 setorder(D, DISTRITO, year)
@@ -139,19 +142,20 @@ LABELS <- c(
   sh_mover_in  = "Share moved in this year",
   sh_obs_prev  = "Share observed previous year",
   small        = "Fewer than MIN_OBS obs.",
-  idl_n_sale_d = "Idealista sale stock (district)",
-  idl_n_rent_d = "Idealista rent stock (district)",
-  idl_n_sec_d  = "Idealista sections (district)",
-  idl_redrawn  = "District code not in 2011 map",
-  idl_sale_d   = "Sale price, district only (EUR/m2)",
-  idl_rent_d   = "Rent, district only (EUR/m2/month)",
-  idl_sale     = "Sale price, district or municipality (EUR/m2)",
-  idl_rent     = "Rent, district or municipality (EUR/m2/month)",
-  idl_sale_l1  = "Sale price, t-1 (EUR/m2)",
-  idl_rent_l1  = "Rent, t-1 (EUR/m2/month)",
-  idl_geo_sale = "Sale price level (dist/mun)",
-  idl_geo_rent = "Rent level (dist/mun)",
-  idl_ptr      = "Price-to-annual-rent ratio"
+  idl_sale     = "Sale price, district (2023 EUR/m2)",
+  idl_rent     = "Rent, district (2023 EUR/m2/month)",
+  idl_ptr      = "Price-to-annual-rent ratio",
+  idl_n_sale   = "Idealista sale stock (sum of quarterly stocks)",
+  idl_n_rent   = "Idealista rent stock (sum of quarterly stocks)",
+  idl_nq_sale  = "Quarters with a sale price",
+  idl_nq_rent  = "Quarters with a rent",
+  idl_n_sec    = "Idealista sections in district",
+  idl_sale_l1  = "Sale price, t-1 (2023 EUR/m2)",
+  idl_rent_l1  = "Rent, t-1 (2023 EUR/m2/month)",
+  idl_n_sale_l1  = "Idealista sale stock, t-1",
+  idl_n_rent_l1  = "Idealista rent stock, t-1",
+  idl_nq_sale_l1 = "Quarters with a sale price, t-1",
+  idl_nq_rent_l1 = "Quarters with a rent, t-1"
 )
 
 for (v in intersect(names(LABELS), names(D))) setattr(D[[v]], "label", LABELS[[v]])

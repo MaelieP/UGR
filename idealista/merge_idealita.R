@@ -1,14 +1,15 @@
 # =============================================================================
 # 09_idealista.R
-# Traitement Idealista seul (aucune microdonnée fiscale lue ici).
+# Traitement Idealista seul
 #   1) Charge et fusionne les trois bases (section x trimestre)
 #   2) Contrôle le découpage des sections
-#   3) Agrège section -> district et commune, trimestre -> année
-#   4) Déflate en €2023 (IPC INE 50934), retards t-1, ratio prix / loyer
+#   3) Agrège section -> district, trimestre -> année (AUCUN seuil appliqué)
+#   4) Déflate en €2023 (IPC INE 50934), retards t-1 au niveau district, ratio prix / loyer
 # Sorties (bucket) :
 #   idealista/merged/idealista_sec_quarter.parquet  section x trimestre
-#   idealista/merged/idealista_geo_year.parquet     (district ou commune) x année
-# Jointure au panel : fonction join_idealista() dans fn_idealista.R
+#   idealista/merged/idealista_dist_year.parquet    district x année
+# Seuils de fiabilité (trimestres, annonces) : appliqués dans l'analyse avec
+# apply_thresholds() ; jointure au panel avec join_idealista() (fn_idealista.R).
 # NON TESTÉ : à exécuter section par section dans la console Onyxia.
 # =============================================================================
 
@@ -27,12 +28,7 @@ SRC <- c(`2012_2016` = "idealista_2012_2016",
          `2022_2026` = "202606_residential_metrics")
 
 OUT_SECQ <- "idealista/merged/idealista_sec_quarter.parquet"
-OUT_GEOY <- "idealista/merged/idealista_geo_year.parquet"
-
-# Seuils (appliqués en dur : valeur mise à NA si non atteint)
-MIN_ADS_Q <- 1L    # stock minimum pour qu'un trimestre compte
-MIN_Q     <- 2L    # trimestres minimum pour une valeur annuelle
-MIN_ADS   <- 6L   # stock annuel minimum (somme des stocks trimestriels)
+OUT_DY   <- "idealista/merged/idealista_dist_year.parquet"
 
 # IPC : INE table 50934, IPC general, media anual (base 2025 = 100)
 # f23 = I_2023 / I_t  (montant nominal de t x f23 -> €2023)
@@ -71,7 +67,16 @@ setnames(IDL, c("LOCATIONID", "PERIOD",
                 "STOCK_RESIDENTIAL_SALE_ALL",     "STOCK_RESIDENTIAL_RENT_ALL"),
          c("sec_raw", "period_raw", "sale", "rent", "n_sale", "n_rent"))
 
-
+# Texte -> numérique (virgule décimale éventuelle -> point), en signalant les pertes
+num_cols <- c("sale", "rent", "n_sale", "n_rent")
+for (v in num_cols) {
+  x   <- trimws(IDL[[v]])
+  num <- suppressWarnings(as.numeric(sub(",", ".", x, fixed = TRUE)))
+  bad <- !is.na(x) & x != "" & is.na(num)
+  if (any(bad)) cat("  ", v, ":", sum(bad), "valeurs non numériques, ex. :",
+                    paste(head(unique(x[bad]), 5), collapse = " | "), "\n")
+  set(IDL, j = v, value = num)
+}
 
 # PERIOD -> date -> année / trimestre (ISO puis jj/mm/aaaa)
 parse_period <- function(x) {
@@ -95,9 +100,7 @@ norm_sec <- function(x) {
   x
 }
 IDL[, sec := norm_sec(sec_raw)]
-
 IDL[, `:=`(dist = substr(sec, 1, 7), mun = substr(sec, 1, 5))]
-
 
 IDL[, t := year * 4L + quarter - 1L]   # index de trimestre
 
@@ -124,13 +127,13 @@ c2c <- rbindlist(lapply(seq_len(nrow(bounds) - 1L), function(k) {
 }))
 print(c2c); fwrite(c2c, file.path(CHK_DIR, "sec_junctions.csv"))
 
-# 2d. Sections perdues au passage à la base 2022_2026 : où ? et cmb 
+# 2d. Sections perdues au passage à la base 2022_2026 : où ? et combien ?
 newb <- IDL[src == "2022_2026", unique(sec)]
 lost <- IDL[src == "2017_2022" & t == max(t[src == "2017_2022"]) & !(sec %in% newb)]
 c2d <- lost[, .(n_sec = .N, stock_sale = sum(n_sale, na.rm = TRUE)), by = .(prov = substr(sec, 1, 2))][order(-n_sec)]
 cat("\nSections perdues en 2022T2 par province :\n"); print(c2d)
 fwrite(c2d, file.path(CHK_DIR, "sec_lost_2022_by_prov.csv"))
-# En somme très peu de sections perdues et encore moins de logements 
+# En somme très peu de sections perdues et encore moins de logements
 
 
 # ---- 3. Sauvegarde section x trimestre --------------------------------------
@@ -142,62 +145,83 @@ tbl <- arrow_table(SQ); tbl$metadata$r <- NULL
 write_parquet(tbl, bkt$path(OUT_SECQ), compression = "zstd")
 cat("Écrit :", OUT_SECQ, "-", nrow(SQ), "lignes\n")
 
-# ---- 4. Section -> district / commune, par trimestre ------------------------
+
+# ---- 4. Section -> district, par trimestre ----------------------------------
 A <- copy(SQ)
 # Prix manquant ou non positif -> poids nul ; stock NA -> 0
 A[is.na(n_sale) | is.na(sale) | sale <= 0, n_sale := 0]
 A[is.na(n_rent) | is.na(rent) | rent <= 0, n_rent := 0]
 
-# Moyenne pondérée par le stock = moyenne sur les annonces
+# Moyenne pondérée par le stock = moyenne sur les annonces (NA si aucune annonce)
 # (exacte si la valeur de section est une moyenne, approchée si c'est une médiane)
 wm <- function(x, n) { s <- sum(n); if (s > 0) sum(x * n, na.rm = TRUE) / s else NA_real_ }
 
-q_agg <- function(code_col, level) {
-  Q <- A[, .(sale = wm(sale, n_sale), rent = wm(rent, n_rent),
-             n_sale = sum(n_sale), n_rent = sum(n_rent), n_sec = uniqueN(sec)),
-         by = c(code_col, "year", "quarter")]
-  setnames(Q, code_col, "geo_code")
-  Q[n_sale < MIN_ADS_Q, sale := NA_real_]
-  Q[n_rent < MIN_ADS_Q, rent := NA_real_]
-  Q[, geo_level := level][]
-}
-GQ <- rbind(q_agg("dist", "dist"), q_agg("mun", "mun"))
+DQ <- A[, .(sale   = wm(sale, n_sale), rent = wm(rent, n_rent),
+            n_sale = sum(n_sale),      n_rent = sum(n_rent),
+            n_sec  = uniqueN(sec)),
+        by = .(dist, year, quarter)]
 
-# ---- 5. Trimestre -> année --------------------------------------------------
-# Moyenne simple des trimestres disponibles ; les lignes restent même si le prix est NA
-GY <- GQ[, .(sale    = if (sum(!is.na(sale)) >= MIN_Q) mean(sale, na.rm = TRUE) else NA_real_,
-             rent    = if (sum(!is.na(rent)) >= MIN_Q) mean(rent, na.rm = TRUE) else NA_real_,
-             nq_sale = sum(!is.na(sale)), nq_rent = sum(!is.na(rent)),
-             n_sale  = sum(n_sale), n_rent = sum(n_rent), n_sec = max(n_sec)),
-         by = .(geo_level, geo_code, year)]
-GY[n_sale < MIN_ADS, sale := NA_real_]
-GY[n_rent < MIN_ADS, rent := NA_real_]
+# ---- 5. Trimestre -> année (aucun seuil) ------------------------------------
+DY <- DQ[, .(sale    = mean(sale, na.rm = TRUE),
+             rent    = mean(rent, na.rm = TRUE),
+             nq_sale = sum(!is.na(sale)),   # trimestres avec un prix de vente
+             nq_rent = sum(!is.na(rent)),
+             n_sale  = sum(n_sale),         # somme des stocks trimestriels
+             n_rent  = sum(n_rent),
+             n_sec   = max(n_sec)),         # sections présentes (max sur l'année)
+         by = .(dist, year)]
+DY[is.nan(sale), sale := NA_real_]
+DY[is.nan(rent), rent := NA_real_]
 
 # ---- 6. Déflation (€2023) ---------------------------------------------------
-miss <- setdiff(unique(GY$year), IPC$year)
+miss <- setdiff(unique(DY$year), IPC$year)
 if (length(miss)) warning("Pas d'indice IPC pour : ", paste(sort(miss), collapse = ", "),
                           " -> années écartées")
-GY <- IPC[GY, on = "year", nomatch = 0L]
-GY[, `:=`(sale = sale * f23, rent = rent * f23)][, f23 := NULL]
+DY <- IPC[DY, on = "year", nomatch = 0L]
+DY[, `:=`(sale = sale * f23, rent = rent * f23)][, f23 := NULL]
 
-# ---- 7. Retards t-1 et ratio prix / loyer -----------------------------------
-L <- GY[, .(geo_level, geo_code, year = year + 1L, sale_l1 = sale, rent_l1 = rent)]
-GY <- L[GY, on = .(geo_level, geo_code, year)]
-GY[, ptr := sale / (12 * rent)]   # années de loyer (vente €/m², loyer €/m²/mois)
+# ---- 7. Retards t-1 (district uniquement) et ratio prix / loyer -------------
+L <- DY[, .(dist, year = year + 1L,
+            sale_l1 = sale, rent_l1 = rent,
+            n_sale_l1 = n_sale, n_rent_l1 = n_rent,
+            nq_sale_l1 = nq_sale, nq_rent_l1 = nq_rent)]
+DY <- L[DY, on = .(dist, year)]          # garde toutes les lignes de DY
+DY[, ptr := sale / (12 * rent)]          # années de loyer (vente €/m², loyer €/m²/mois)
 
-setcolorder(GY, c("geo_level", "geo_code", "year", "sale", "rent", "sale_l1", "rent_l1", "ptr",
-                  "n_sale", "n_rent", "nq_sale", "nq_rent", "n_sec"))
-setorder(GY, geo_level, geo_code, year)
-stopifnot(!anyDuplicated(GY, by = c("geo_level", "geo_code", "year")))
+setcolorder(DY, c("dist", "year", "sale", "rent", "ptr",
+                  "n_sale", "n_rent", "nq_sale", "nq_rent", "n_sec",
+                  "sale_l1", "rent_l1", "n_sale_l1", "n_rent_l1", "nq_sale_l1", "nq_rent_l1"))
+setorder(DY, dist, year)
+stopifnot(!anyDuplicated(DY, by = c("dist", "year")),
+          all(grepl("^[0-9]{7}$", DY$dist)))
 
 # ---- 8. Contrôles et sauvegarde ---------------------------------------------
-chk_prices <- GY[, .(n = .N, n_sale_ok = sum(!is.na(sale)), med_sale = median(sale, na.rm = TRUE),
-                     n_rent_ok = sum(!is.na(rent)), med_rent = median(rent, na.rm = TRUE),
-                     med_ptr = median(ptr, na.rm = TRUE)),
-                 by = .(geo_level, year)][order(geo_level, year)]
-print(chk_prices)
-fwrite(chk_prices, file.path(CHK_DIR, "geo_year_prices.csv"))
+wmedian <- function(x, w) {
+  ok <- !is.na(x) & !is.na(w) & w > 0
+  x <- x[ok]; w <- w[ok]
+  if (!length(x)) return(NA_real_)
+  o <- order(x); x <- x[o]; w <- w[o]
+  x[which(cumsum(w) >= sum(w) / 2)[1]]
+}
 
-tbl <- arrow_table(GY); tbl$metadata$r <- NULL
-write_parquet(tbl, bkt$path(OUT_GEOY), compression = "zstd")
-cat("Écrit :", OUT_GEOY, "-", nrow(GY), "lignes\n")
+wmean <- function(x, w) {
+  ok <- !is.na(x) & !is.na(w) & w > 0
+  if (!any(ok)) NA_real_ else sum(x[ok] * w[ok]) / sum(w[ok])
+}
+
+chk <- DY[, .(n_dist      = .N,
+              pct_sale    = round(100 * mean(!is.na(sale)), 1),
+              pct_rent    = round(100 * mean(!is.na(rent)), 1),
+              med_nq_sale = as.numeric(median(nq_sale)),
+              med_n_sale  = as.numeric(median(n_sale)),
+              med_sale    = wmedian(sale, n_sale),
+              moy_sale    = wmean(sale, n_sale),
+              med_rent    = wmedian(rent, n_rent),
+              moy_rent    = wmean(rent, n_rent)),
+          by = year][order(year)]
+print(chk)
+fwrite(chk, file.path(CHK_DIR, "dist_year_prices.csv"))
+
+tbl <- arrow_table(DY); tbl$metadata$r <- NULL
+write_parquet(tbl, bkt$path(OUT_DY), compression = "zstd")
+cat("Écrit :", OUT_DY, "-", nrow(DY), "lignes\n")

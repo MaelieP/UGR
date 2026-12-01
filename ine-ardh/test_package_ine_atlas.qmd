@@ -1,9 +1,17 @@
 ---
 title: "test_package_ine_atlas"
-format: html
+execute:
+  echo: false
+  warning: false
+  message: false
+format:
+  pdf:
+    toc: false
+    number-sections: false
+    colorlinks: true
 ---
 
-This script tests the ineAtlas package made by Pablo García Guzmán that creates functions to download Atlas but also census tables in one click : https://pablogguz.github.io/ineAtlas.data/
+This script tests the ineAtlas package made by Pablo García Guzmán that creates functions to download Atlas but also census tables in one click : [link](https://pablogguz.github.io/ineAtlas.data/) 
 
 ### 1. First in this script I extract ARDH data for 2015-2024 and save it in the S3 thus replacing the previous databases that I had constructed through API request. This method is much faster and creates more readable databases. I have checked (27/11) that databases extracted from my method (API extraction) have the same number as the ones from the ineAtlas package that we use here
 
@@ -12,36 +20,73 @@ This script tests the ineAtlas package made by Pablo García Guzmán that create
 ## I. ARDH extraction
 
 ```{r}
+#| output: false
 # install.packages("ineAtlas")
 
 library(sf)
 library(ineAtlas)
 library(geos) 
-
+library(dplyr)
+library(aws.s3)
+library(arrow)
 ```
 
 ```{r}
+#| output: false
 
-inc  <- get_atlas("income", "municipality", cache_dir = "~/work/UGR/adrh_cache")
+inc  <- get_atlas("income", "district", cache_dir = "~/work/UGR/adrh_cache")
+inc_sources <- get_atlas("income_sources", "district", cache_dir = "~/work/UGR/adrh_cache")
 demo <- get_atlas("demographics", "district",  cache_dir = "~/work/UGR/adrh_cache")
-gini <- get_atlas("gini_p80p20", "municipality", cache_dir = "~/work/UGR/adrh_cache")
+gini <- get_atlas("gini_p80p20", "district", cache_dir = "~/work/UGR/adrh_cache")
+#distrib_sex <- get_atlas("distribution_sex", "district", cache_dir = "~/work/UGR/adrh_cache")
+#distrib_sex_age <- get_atlas("distribution_sex_age", "district", cache_dir = "~/work/UGR/adrh_cache")
+#distrib_sex_nationality <- get_atlas("distribution_sex_nationality", "district", cache_dir = "~/work/UGR/adrh_cache")
+
+```
+
+```{r enregistrer bases ine_adrh}
+
+bucket  <- "mperier"   
+dossier <- "ine_adrh"
+
+bases <- list(
+  income         = inc,
+  income_sources = inc_sources,
+  demographics   = demo,
+  gini_p80p20    = gini
+)
+
+for (nom in names(bases)) {
+  aws.s3::s3write_using(
+    bases[[nom]],
+    FUN    = arrow::write_parquet,
+    object = paste0(dossier, "/", nom, "_district.parquet"),
+    bucket = bucket,
+    opts   = list(region = "")
+  )
+  message("OK : ", nom)
+}
+
+# Vérifier ce qui est dans le dossier
+aws.s3::get_bucket_df(bucket, prefix = dossier, region = "")$Key
 ```
 
 ```{r}
-demo_test <- demo %>% filter(year %in% c("2016", "2017", "2018", "2019", "2020", "2021", "2022", "2023"))
-```
-
-```{r}
+#| output: false
 
 geo_2025 <- get_tract_geom(2025, cache_dir = "~/work/UGR/adrh_cache")
 geo_2016 <- get_tract_geom(2016, cache_dir = "~/work/UGR/adrh_cache")
-st_crs(geo)                      # vérifier le CRS
-nchar(geo$tract_code[1:5])       # 10 chiffres attendus : CPRO(2)+CMUN(3)+dist(2)+secc(3)
-
+st_crs(geo_2016)   # vérifier le CRS
+st_crs(geo_2025) 
+nchar(geo_2016$tract_code[1:5]) # 10 chiffres attendus :CPRO(2)+CMUN(3)+dist(2)+secc(3)
+nchar(geo_2025$tract_code[1:5]) 
 ```
+
+## II. Compare districts delimitations between yrs
 
 ```{r}
 #| echo: false 
+#| output: false
 
 # --- Paramètres --------------------------------------------------------------
 annee_avant  <- 2016   # <- choisis tes deux années ici
@@ -69,6 +114,25 @@ g_apres <- prep(get(paste0("geo_", annee_apres)))
 # S'il y en a, les fusionner d'abord :
 # g_avant <- g_avant |> group_by(tract_code, municipality, province) |> summarise(.groups = "drop")
 
+# >>> passage éventuel au niveau district <<<
+niveau <- "district"   # "tract" ou "district"
+
+vers_district <- function(g) {
+  g |>
+    mutate(tract_code = substr(tract_code, 1, 7)) |>
+    group_by(tract_code) |>
+    summarise(municipality = first(municipality),
+              province     = first(province),
+              .groups = "drop") |>
+    st_make_valid()
+}
+
+if (niveau == "district") {
+  g_avant <- vers_district(g_avant)
+  g_apres <- vers_district(g_apres)
+}
+# >>> fin de l'ajout <<<
+
 # Normalisation des noms (pour ignorer accents / casse / espaces)
 norm <- function(x) toupper(trimws(iconv(x, to = "ASCII//TRANSLIT")))
 
@@ -83,6 +147,7 @@ nouveaux <- setdiff(codes_apres, codes_avant)   # apparus après
 # --- 2. Changements de nom (tracts communs) ----------------------------------
 i_av <- match(communs, g_avant$tract_code)
 i_ap <- match(communs, g_apres$tract_code)
+
 
 comp <- tibble(
   annee_avant = annee_avant,
@@ -118,8 +183,9 @@ comp <- comp |>
     var_aire             = (aire_apres - aire_avant) / aire_avant,
     aire_diff_m2         = aire_diff,
     aire_diff_robuste_m2 = aire_diff_robuste,
-    # Changement "réel" : il reste de la surface modifiée une fois les liserés supprimés
-    chg_geom             = aire_diff_robuste > 1,
+   # Changement "réel" : plus de 1 % de la surface initiale modifiée (après suppression des liserés)
+    pct_aire_modif       = 100 * aire_diff_robuste / aire_avant,
+    chg_geom             = pct_aire_modif >= 1,
     type_changement = case_when(
       chg_nom & chg_geom ~ "nom + géométrie",
       chg_nom            ~ "nom seulement",
@@ -128,47 +194,59 @@ comp <- comp |>
     )
   )
 
-# --- 4. Synthèse -------------------------------------------------------------
-n_avant <- length(codes_avant)
+```
 
-synthese <- tibble(
-  indicateur = c(paste("Tracts", lib_avant), paste("Tracts", lib_apres),
-                 paste("Disparus (code absent en", lib_apres, ")"),
-                 paste("Nouveaux (code absent en", lib_avant, ")"),
-                 "Communs aux deux années",
-                 "  dont changement de municipalité", "  dont changement de province",
-                 "  dont changement de géométrie",
-                 "  dont nom ET géométrie"),
-  n = c(n_avant, length(codes_apres), length(disparus), length(nouveaux), length(communs),
-        sum(comp$chg_mun), sum(comp$chg_prov), sum(comp$chg_geom),
-        sum(comp$chg_nom & comp$chg_geom))
-) |>
-  mutate(part_vs_avant = round(100 * n / n_avant, 2))
 
-cat("\n=== Comparaison", lib_avant, "->", lib_apres, "===\n")
-print(synthese)
+::: {.callout-note}
+We compare the geometry (meaning the geographical outline of a given geo level between two years). Precisely, here we compare : 
+**Level:** `r niveau` · **Years compared:** `r lib_avant` → `r lib_apres`.
+To run the same comparison on the other level, change `niveau` in the parameters chunk.
+:::
 
-# Répartition des types de changement parmi les tracts communs
-comp |> count(type_changement) |> mutate(part = round(100 * n / sum(n), 2)) |> print()
+```{r}
+#| label: tbl-change-type
+#| tbl-cap: !expr paste0("Type of change among ", niveau, " present in both ", lib_avant, " and ", lib_apres)
 
-# Par province (année de départ)
-par_province <- comp |>
+comp |>
+  count(type_changement) |>
+  mutate(
+    type_changement = recode(type_changement,
+                             "aucun changement"    = "No change",
+                             "nom seulement"       = "Name only",
+                             "géométrie seulement" = "Geometry only",
+                             "nom + géométrie"     = "Name and geometry"),
+    pct = 100 * n / sum(n)
+  ) |>
+  arrange(desc(n)) |>
+  knitr::kable(col.names = c("Type of change", "N", "%"),
+               digits = 1, format.args = list(big.mark = ","))
+```
+
+
+```{r}
+#| label: tbl-province
+#| tbl-cap: "Share of tracts with a change, by province (initial year)"
+comp |>
   group_by(prov_avant) |>
   summarise(n_tracts     = n(),
-            pct_chg_nom  = round(100 * mean(chg_nom), 2),
-            pct_chg_geom = round(100 * mean(chg_geom), 2),
+            pct_chg_nom  = 100 * mean(chg_nom),
+            pct_chg_geom = 100 * mean(chg_geom),
             .groups = "drop") |>
-  arrange(desc(pct_chg_geom))
-print(par_province)
+  arrange(desc(pct_chg_geom)) |>
+  knitr::kable(col.names = c("Province", "N tracts", "% name change", "% geometry change"),
+               digits = 1, format.args = list(big.mark = ","))
+```
 
-# Ampleur des changements de géométrie : surface modifiée (après érosion), en m²
-#print(quantile(comp$aire_diff_robuste_m2[comp$chg_geom], c(.1, .25, .5, .75, .9, .99)))
+```{r}
+#| include: false
+n_typo <- sum(comp$chg_mun_brut & !comp$chg_mun)
 
-cat("Changements purement typographiques de municipalité :",
-    sum(comp$chg_mun_brut & !comp$chg_mun), "\n")
+```
 
-# --- 5. (Optionnel) Où sont passés les tracts disparus ? ---------------------
-# Table de passage avant -> après par recouvrement spatial
+```{r}
+#| include: false
+#| cache: true
+# Table de passage avant -> après par recouvrement spatial (calcul lent -> cache)
 passage <- st_intersection(
   g_avant |> filter(tract_code %in% disparus) |> select(code_avant = tract_code),
   g_apres |> select(code_apres = tract_code)
@@ -177,16 +255,21 @@ passage <- st_intersection(
   st_drop_geometry() |>
   group_by(code_avant) |>
   mutate(part_du_tract_avant = aire_m2 / sum(aire_m2)) |>
-  filter(part_du_tract_avant > 0.01) |>        # ignore les micro-recouvrements
+  filter(part_du_tract_avant > 0.01) |>
   arrange(code_avant, desc(part_du_tract_avant)) |>
   ungroup()
-
-# Nombre de tracts "après" qui recouvrent chaque tract disparu
-# (1 = recodage simple, >1 = scission)
-passage |> count(code_avant, name = "n_tracts_apres") |> count(n_tracts_apres) |> print()
-
-# --- 6. Export / visualisation rapide ----------------------------------------
-# write.csv(comp, paste0("comparaison_tracts_", lib_avant, "_", lib_apres, ".csv"), row.names = FALSE)
-# plot(g_avant[g_avant$tract_code %in% comp$tract_code[comp$chg_geom], "geom"])
-
 ```
+
+```{r}
+#| label: tbl-disappeared
+#| tbl-cap: !expr paste0("Disappeared tracts by number of ", lib_apres, " tracts covering them")
+n_disp  <- length(disparus)
+n_split <- passage |> count(code_avant) |> filter(n > 1) |> nrow()
+```
+
+Only `r n_disp` districts (`r round(100 * n_disp / length(codes_avant), 1)` %) disappeared
+between `r lib_avant` and `r lib_apres`; `r n_disp - n_split` of them fall entirely within
+a single `r lib_apres` district and `r n_split` were split between several.
+
+
+
