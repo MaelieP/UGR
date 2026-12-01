@@ -15,16 +15,17 @@ sh_hh_rent,Share in household with rental income
 sh_mover_in,Share moved in this year
 sh_obs_prev,Share observed previous year
 small,Fewer than MIN_OBS obs.
-idl_n_sale_d,Idealista sale stock (district)
-idl_n_rent_d,Idealista rent stock (district)
-idl_n_sec_d,Idealista sections (district)
-idl_redrawn,District code not in 2011 map
-idl_sale_d,"Sale price, district only (EUR/m2)"
-idl_rent_d,"Rent, district only (EUR/m2/month)"
-idl_sale,"Sale price, district or municipality (EUR/m2)"
-idl_rent,"Rent, district or municipality (EUR/m2/month)"
-idl_sale_l1,"Sale price, t-1 (EUR/m2)"
-idl_rent_l1,"Rent, t-1 (EUR/m2/month)"
-idl_geo_sale,Sale price level (dist/mun)
-idl_geo_rent,Rent level (dist/mun)
+idl_sale,"Sale price, district (2023 EUR/m2)"
+idl_rent,"Rent, district (2023 EUR/m2/month)"
 idl_ptr,Price-to-annual-rent ratio
+idl_n_sale,Idealista sale stock (sum of quarterly stocks)
+idl_n_rent,Idealista rent stock (sum of quarterly stocks)
+idl_nq_sale,Quarters with a sale price
+idl_nq_rent,Quarters with a rent
+idl_n_sec,Idealista sections in district
+idl_sale_l1,"Sale price, t-1 (2023 EUR/m2)"
+idl_rent_l1,"Rent, t-1 (2023 EUR/m2/month)"
+idl_n_sale_l1,"Idealista sale stock, t-1"
+idl_n_rent_l1,"Idealista rent stock, t-1"
+idl_nq_sale_l1,"Quarters with a sale price, t-1"
+idl_nq_rent_l1,"Quarters with a rent, t-1"

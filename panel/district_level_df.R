@@ -107,9 +107,6 @@ cat("Part des districts-années sous", MIN_OBS, "observations :", D[, mean(small
 IDY <- load_idealista(bkt)
 join_idealista(D, IDY, dist_col = "DISTRITO", min_q = 2, min_ads = 6)   # idl_* : district uniquement, €2023
 
-# Stocks d'annonces au niveau district (pour juger de la précision des prix)
-D[IDY[geo_level == "dist"], on = .(DISTRITO = geo_code, year),
-  `:=`(idl_n_sale_d = i.n_sale, idl_n_rent_d = i.n_rent, idl_n_sec_d = i.n_sec)]
 
 # ---- 5. Contrôles et sauvegarde ---------------------------------------------
 print(D[, .(n_dist = .N, pop_M = sum(pop_w) / 1e6, med_n_obs = median(n_obs),

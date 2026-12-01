@@ -1,13 +1,7 @@
-base
-methods
-datasets
-utils
-grDevices
-graphics
-stats
 sf
 ineAtlas
 geos
 dplyr
 aws.s3
 arrow
+data.table

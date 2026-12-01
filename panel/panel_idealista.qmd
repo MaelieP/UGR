@@ -34,11 +34,6 @@ Il faudrait croiser revenu et prix de vente/loc dans les districts et aussi iné
 
 ```{r}
 
-YR <- 2022L
-P  <- PANEL[year == YR & !is.na(w)]
-
-P[, q_inc  := qcut(eq_rbd,   w)]
-P[, q_sale := qcut(idl_sale, w)]
 
 # Quintiles pondérés ; les ex aequo restent dans le même quintile
 wbreaks <- function(x, w, p = c(.2, .4, .6, .8)) {
@@ -56,6 +51,12 @@ wmed <- function(x, w) {
   x[ok][o][which(cumsum(w[ok][o]) >= sum(w[ok]) / 2)[1L]]
 }
 
+#
+YR <- 2022L
+P  <- PANEL[year == YR & !is.na(w)]
+
+P[, q_inc  := qcut(eq_rbd,   w)]
+P[, q_sale := qcut(idl_sale, w)]
 
 # ---- Libellés et notes ----
 LAB_INC <- c(Q1 = "Q1 (20 % con menos ingresos)", Q2 = "Q2", Q3 = "Q3", Q4 = "Q4",
@@ -67,7 +68,7 @@ fr  <- function(x, d = 1) formatC(x, format = "f", digits = d, decimal.mark = ",
 NOTE <- c(
   "Ámbito: personas residentes en España, excepto País Vasco y Navarra, ponderadas.",
   "Renta: renta disponible equivalente del hogar, euros de 2023.",
-  "Precio: Idealista, media anual del distrito de residencia (en su defecto, del municipio), euros de 2023.",
+  "Precio: Idealista, media anual del distrito de residencia, euros de 2023.",
   "Quintiles ponderados, calculados sin valores ausentes. Q1 de precio = distritos más baratos.",
   "Fuentes: Panel de Hogares (IEF-AEAT-INE), Idealista; elaboración propia.")
 
@@ -162,7 +163,7 @@ wpct <- function(x, w) {
 P[, pct := wpct(eq_rbd, w)]
 
 # Prix mesuré au district uniquement ; écarts en log à trois références
-G <- P[!is.na(pct) & idl_geo_sale %in% "dist"]
+G <- P[!is.na(pct) & !is.na(idl_sale)]
 G[, `:=`(lp = log(idl_sale), prov = substr(DISTRITO, 1, 2), mun = substr(DISTRITO, 1, 5))]
 G[, d_nat  := lp - weighted.mean(lp, w)]
 G[, d_prov := lp - weighted.mean(lp, w), by = prov]
@@ -192,15 +193,31 @@ Je ne sais pas si je trouve ce graphique si intéressant car il aplatit un phén
 Idée : faire une ACM pour caractériser type de districts ?
 
 ```{r}
+# ---- Paramètres ----
+MIN_OBS <- 100L   # observations du panel par district-année (bruit sur le revenu)
+MIN_ADS <- 10L    # annonces de vente par district-année (bruit sur le prix)
+MIN_YRS <- 6L     # nombre minimal d'années valides sur 2016-2023 pour estimer une tendance
 
+# ---- Table district x année : log du revenu médian et du prix de vente ----
+TRD <- DL[year %between% c(2016L, 2023L) &
+            n_obs >= MIN_OBS & idl_n_sale >= MIN_ADS &
+            rbd_med >= 3000 & idl_sale > 0,
+          .(DISTRITO, year, li = log(rbd_med), lp = log(idl_sale), pop_w)]
+TRD[, n_yrs := .N, by = DISTRITO]
+TRD <- TRD[n_yrs >= MIN_YRS]
 
-# Croissance annuelle tendancielle (%), sur toutes les années
-TR <- B[, .(g_renta  = 100 * coef(lm(li ~ year))[2],
-            g_precio = 100 * coef(lm(lp ~ year))[2],
-            w0 = w0[1]), by = DISTRITO]
+# ---- Tendance annuelle : pente MCO sur le log, convertie en % par an ----
+slope <- function(y, t) { tc <- t - mean(t); sum(tc * (y - mean(y))) / sum(tc^2) }
+TR <- TRD[, .(g_renta  = 100 * (exp(slope(li, year)) - 1),
+              g_precio = 100 * (exp(slope(lp, year)) - 1),
+              w0       = mean(pop_w)),                 # poids : population moyenne du district
+          by = DISTRITO]
 
-# Coupure à la médiane pondérée sur chaque axe
-wmed <- function(x, w) { o <- order(x); x[o][which(cumsum(w[o]) >= sum(w) / 2)[1L]] }
+# ---- Coupure à la médiane pondérée sur chaque axe ----
+wmed <- function(x, w) {
+  ok <- !is.na(x) & !is.na(w); o <- order(x[ok])
+  x[ok][o][which(cumsum(w[ok][o]) >= sum(w[ok]) / 2)[1L]]
+}
 m_r <- wmed(TR$g_renta, TR$w0); m_p <- wmed(TR$g_precio, TR$w0)
 
 TR[, tipo := factor(fcase(
@@ -211,13 +228,27 @@ TR[, tipo := factor(fcase(
   levels = c("Suben precios y rentas", "Suben precios, rentas rezagadas",
              "Suben rentas, precios rezagados", "Precios y rentas rezagados"))]
 
-# Tableau
-TR[, .(n_distritos = .N,
-       pct_poblacion   = round(100 * sum(w0) / TR[, sum(w0)], 1),
-       crec_renta_med  = round(weighted.mean(g_renta,  w0), 2),
-       crec_precio_med = round(weighted.mean(g_precio, w0), 2)), by = tipo][order(tipo)]
+NOTE_TR <- c(
+  paste0("Distritos con al menos ", MIN_YRS, " años entre 2016 y 2023 con ", MIN_OBS,
+         " observaciones del panel o más y ", MIN_ADS, " anuncios de venta o más."),
+  "Crecimiento: pendiente de la regresión del logaritmo sobre el año, en % anual. Euros constantes de 2023.",
+  "Cortes en las medianas ponderadas por población.",
+  "Fuentes: Panel de Hogares (IEF-AEAT-INE), Idealista; elaboración propia.")
 
-# Graphique
+# ---- Tableau ----
+TT <- TR[, .(n_dist = .N,
+             pob    = 100 * sum(w0) / TR[, sum(w0)],
+             cr     = weighted.mean(g_renta,  w0),
+             cp     = weighted.mean(g_precio, w0)), by = tipo][order(tipo)]
+
+kbl(TT, booktabs = TRUE, digits = c(0, 0, 1, 2, 2), format.args = FMT, align = c("l", rep("r", 4)),
+    col.names = c("Tipo de distrito", "Distritos", "Población (%)",
+                  "Crec. renta (% anual)", "Crec. precio (% anual)"),
+    caption = "Evolución de la renta y del precio de venta por distrito, 2016-2023") |>
+  footnote(general = NOTE_TR, general_title = "", threeparttable = TRUE) |>
+  kable_styling(latex_options = "hold_position", font_size = 9)
+
+# ---- Graphique ----
 ggplot(TR, aes(g_renta, g_precio, colour = tipo)) +
   geom_vline(xintercept = m_r, linetype = "dashed", colour = "grey50") +
   geom_hline(yintercept = m_p, linetype = "dashed", colour = "grey50") +
@@ -226,7 +257,7 @@ ggplot(TR, aes(g_renta, g_precio, colour = tipo)) +
   labs(x = "Crecimiento anual de la renta mediana (%, tendencia 2016-2023)",
        y = "Crecimiento anual del precio de venta (%, tendencia 2016-2023)",
        colour = NULL,
-       caption = "Líneas discontinuas: medianas ponderadas por población. Euros constantes de 2023.\nFuentes: Panel de Hogares (IEF-AEAT-INE), Idealista; elaboración propia.") +
+       caption = paste(NOTE_TR, collapse = "\n")) +
   theme_minimal() + theme(legend.position = "bottom", legend.direction = "vertical")
 ```
 
@@ -240,12 +271,11 @@ M2_RENT <- 70     # surface du logement type en location (m²) - médiane ine 20
 SCALE   <- 1.5    # échelle OCDE du ménage de référence (2 adultes)
 MIN_OBS <- 100L; MIN_ADS <- 40L
 
-A <- DL[n_obs >= MIN_OBS & !(idl_redrawn %in% TRUE) & rbd_med >= 3000]
-A[, inc_hh := rbd_med * SCALE]   # revenu disponible médian du ménage de référence (€2023)
+A <- DL[n_obs >= MIN_OBS & rbd_med >= 3000]
+A[, inc_hh := rbd_med * SCALE]
 
-# Années de revenu pour acheter / part du revenu en loyer
-A[idl_n_sale_d >= MIN_ADS, anos_compra   := M2_BUY  * idl_sale_d / inc_hh]
-A[idl_n_rent_d >= MIN_ADS, pct_alquiler  := 100 * 12 * M2_RENT * idl_rent_d / inc_hh]
+A[idl_n_sale >= MIN_ADS, anos_compra  := M2_BUY  * idl_sale / inc_hh]
+A[idl_n_rent >= MIN_ADS, pct_alquiler := 100 * 12 * M2_RENT * idl_rent / inc_hh]
 
 # ---- Tableau par année (distribution entre districts, pondérée par la population) ----
 wq <- function(x, w, p) { ok <- !is.na(x); o <- order(x[ok]); cw <- cumsum(w[ok][o]) / sum(w[ok])

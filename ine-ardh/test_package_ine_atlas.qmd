@@ -13,9 +13,11 @@ format:
 
 This script tests the ineAtlas package made by Pablo García Guzmán that creates functions to download Atlas but also census tables in one click : [link](https://pablogguz.github.io/ineAtlas.data/) 
 
-### 1. First in this script I extract ARDH data for 2015-2024 and save it in the S3 thus replacing the previous databases that I had constructed through API request. This method is much faster and creates more readable databases. I have checked (27/11) that databases extracted from my method (API extraction) have the same number as the ones from the ineAtlas package that we use here
+### 1. This script extracts ARDH data from 2015-2024 using the ineAtlas package instead of using API requests 
 
-### 2. Then we use the geometry download functionality to assess how common is the change of geometry of the censal sections between two periods
+So (27/11) I replace the databases that I had extracted from API request with databases extracted from ineAtlas package. I do this for two reasons, 1) it's much faster with the package 2) it creates more synthetic databases (one colonne per variable instead of one line per districtXvariable) and in english. I checked that the databases gave the same numbers. 
+
+### 2. Then we use the geometry download functionality of the package to assess how often and how common it is for districts or censal sections to change geometry over the yrs. 
 
 ## I. ARDH extraction
 
@@ -29,6 +31,8 @@ library(geos)
 library(dplyr)
 library(aws.s3)
 library(arrow)
+library(data.table)
+library(kableExtra)
 ```
 
 ```{r}
@@ -48,6 +52,7 @@ gini <- get_atlas("gini_p80p20", "district", cache_dir = "~/work/UGR/adrh_cache"
 
 bucket  <- "mperier"   
 dossier <- "ine_adrh"
+bkt <- arrow::s3_bucket("mperier", endpoint_override = Sys.getenv("AWS_S3_ENDPOINT"))
 
 bases <- list(
   income         = inc,
@@ -69,7 +74,47 @@ for (nom in names(bases)) {
 
 # Vérifier ce qui est dans le dossier
 aws.s3::get_bucket_df(bucket, prefix = dossier, region = "")$Key
+
+files <- grep("parquet$", bkt$ls("ine_adrh"), value = TRUE)
+
+COLS <- rbindlist(lapply(files, function(f) {
+  nm <- names(read_parquet(bkt$path(f), as_data_frame = FALSE))
+  data.table(Base = tools::file_path_sans_ext(basename(f)),
+             `N columnas` = length(nm),
+             Columnas = paste(nm, collapse = ", "))
+}))
+
+kbl(COLS, booktabs = TRUE, caption = "Columns of each ADRH database :") |>
+  column_spec(3, width = "11cm") |>                       # retour à la ligne dans la colonne
+  kable_styling(latex_options = "hold_position", font_size = 8)
 ```
+Merge them in a signle database ADRH
+```{r}
+#| echo: false
+noms  <- c("income", "income_sources", "demographics", "gini_p80p20")
+bases <- setNames(lapply(noms, function(n)
+  as.data.table(read_parquet(bkt$path(paste0("ine_adrh/", n, "_district.parquet"))))), noms)
+
+# Clé = colonnes présentes dans les 4 bases (année + identifiants géographiques)
+keys <- Reduce(intersect, lapply(bases, names))
+cat("Clé de jointure :", keys, "\n")
+
+# Une ligne par clé dans chaque base ?
+for (n in noms) cat(n, ":", nrow(bases[[n]]), "lignes,",
+                    sum(duplicated(bases[[n]], by = keys)), "doublons\n")
+
+# Jointure complète (on garde les districts-années présents dans au moins une base)
+ADRH <- Reduce(function(a, b) merge(a, b, by = keys, all = TRUE), bases)
+stopifnot(!anyDuplicated(ADRH, by = keys))
+
+cat("\nADRH :", nrow(ADRH), "lignes,", ncol(ADRH), "colonnes\n")
+print(ADRH[, .N, by = year][order(year)])
+
+f <- "ine_adrh/adrh_district.parquet"
+write_parquet(ADRH, bkt$path(f))
+message("Écrit : ", f, " - ", nrow(ADRH), " lignes")
+```
+
 
 ```{r}
 #| output: false
@@ -225,7 +270,7 @@ comp |>
 
 ```{r}
 #| label: tbl-province
-#| tbl-cap: "Share of tracts with a change, by province (initial year)"
+#| tbl-cap: !expr paste0("Share of ", niveau, " with a change, by province (", lib_avant,")")
 comp |>
   group_by(prov_avant) |>
   summarise(n_tracts     = n(),
