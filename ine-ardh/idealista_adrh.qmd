@@ -21,7 +21,7 @@ The documentation to the ADRH of the INE is availble [here](#0)
 ```{r}
 #| label: setup
 #| include: false
-library(data.table); library(arrow); library(knitr); library(kableExtra); library(ggplot2)
+library(data.table); library(arrow); library(knitr); library(kableExtra); library(ggplot2); library(fixest) 
  
 # ---- Parameters -------------------------------------------------------------
 bkt     <- s3_bucket("mperier", endpoint_override = Sys.getenv("AWS_S3_ENDPOINT"))
@@ -183,8 +183,7 @@ Explaining the NA percentages :
 - Until 2019 (included), INE did not publish any information for municipios under 100 inhabitants in order to keep confidentiality (section 2 p.4)
 - From 2020 onwards, in districts under 100 ppl, person and hh net and brut income are replaced by those of the municipality. If the municipality is also under 100, then the income variables are a mean of all the under 100 ppl municipalities in the same province !
 - From 2020 onwards, demographic variables are published for districts regardless of their nmb of inhabitants (which explains the sudden fall in NA %)
-- Inequality variables (gini etc.) are only mentionned for districts over 100
-For the idealista variables, it just represents the proportion of districts in which there were no idealista ads 
+- Inequality variables (gini etc.) are only mentionned for districts over 100 For the idealista variables, it just represents the proportion of districts in which there were no idealista ads
 
 ```{r}
 #| label: tbl-coverage
@@ -239,11 +238,280 @@ ggplot(EV, aes(year, index, colour = variable)) +
        caption = paste("Idealista prices: districts above the reliability thresholds only.", SRC_NOTE, sep = "\n")) +
   theme_minimal(base_size = 9) + theme(legend.position = "bottom")
 ```
-CORRÉLATION 
+
+# Correlations
+
+The functions below make it possible to run many correlation analyses with the same code. `corr_mat()` computes a weighted correlation matrix on complete cases, with three options: Pearson or Spearman, log of selected variables, and removal of group means (`demean_by`) to compare districts *within* the same province or municipality. Raw correlations across Spain are largely driven by the urban–rural divide; within-province or within-city correlations compare districts that share a housing market.
+
 ```{r}
-
-
-
+#| label: corr-fun
+#| include: false
+# use = "complete": districts with ALL variables (same sample for every cell)
+# use = "pairwise": each cell uses districts with both variables (N varies by cell)
+# optional: variables allowed to be missing. The base sample = districts with all the
+#   OTHER variables; cells involving an optional variable use the base sample restricted
+#   to districts where that variable is available (nested sub-sample, N reported).
+corr_mat <- function(dt, vars, w = "population", method = c("pearson", "spearman"),
+                     log_vars = NULL, demean_by = NULL, use = c("complete", "pairwise"),
+                     optional = NULL) {
+  method <- match.arg(method); use <- match.arg(use)
+  optional <- intersect(optional, vars)
+  if (length(optional)) { use <- "optional"; vars <- c(setdiff(vars, optional), optional) }  # optional last
+  X <- copy(dt)
+  if (is.null(w)) { X[, .w := 1]; w <- ".w" }
+  X <- X[!is.na(get(w)) & get(w) > 0, c(vars, w, demean_by), with = FALSE]
+  if (!is.null(demean_by)) X <- X[complete.cases(X[, ..demean_by])]
+  for (v in intersect(log_vars, vars)) set(X, j = v, value = fifelse(X[[v]] > 0, log(X[[v]]), NA_real_))
+  if (use == "complete") X <- X[complete.cases(X[, ..vars])]
+  if (use == "optional") { core <- setdiff(vars, optional); X <- X[complete.cases(X[, ..core])] }
+ 
+  # Ranks (Spearman) and group demeaning, variable by variable on available values
+  for (v in vars) {
+    if (method == "spearman") set(X, j = v, value = frank(X[[v]], na.last = "keep"))
+    if (!is.null(demean_by))
+      X[!is.na(get(v)), (v) := { ww <- get(w); x <- get(v); x - sum(x * ww) / sum(ww) }, by = demean_by]
+  }
+ 
+  wcor <- function(x, y, ww) {
+    ok <- !is.na(x) & !is.na(y); x <- x[ok]; y <- y[ok]; ww <- ww[ok] / sum(ww[ok])
+    mx <- sum(ww * x); my <- sum(ww * y)
+    sum(ww * (x - mx) * (y - my)) / sqrt(sum(ww * (x - mx)^2) * sum(ww * (y - my)^2))
+  }
+  k <- length(vars)
+  C <- matrix(1, k, k, dimnames = list(vars, vars)); N <- matrix(NA_integer_, k, k, dimnames = list(vars, vars))
+  for (i in seq_len(k)) for (j in seq_len(k)) {
+    N[i, j] <- sum(!is.na(X[[vars[i]]]) & !is.na(X[[vars[j]]]))
+    if (i < j) C[i, j] <- C[j, i] <- wcor(X[[vars[i]]], X[[vars[j]]], X[[w]])
+  }
+  attr(C, "N") <- N; attr(C, "use") <- use; attr(C, "optional") <- optional
+  C
+}
+ 
+n_label <- function(C) {
+  N <- attr(C, "N"); fm <- function(x) format(x, big.mark = ",")
+  switch(attr(C, "use"),
+    complete = paste0("N = ", fm(N[1, 1]), " districts (complete cases)."),
+    pairwise = paste0("Pairwise N: ", fm(min(N)), " to ", fm(max(N)), " districts."),
+    optional = {
+      opt <- attr(C, "optional")
+      paste0("N = ", fm(N[1, 1]), " districts with all variables except ", paste(opt, collapse = ", "),
+             ". Cells involving ", paste(paste0(opt, " (N = ", fm(diag(N)[opt]), ")"), collapse = ", "),
+             ": sub-sample where the variable is available.")
+    })
+}
+ 
+plot_corr <- function(C, title = NULL) {
+  L <- as.data.table(as.table(C)); setnames(L, c("v1", "v2", "r"))
+  L[, `:=`(v1 = factor(v1, levels = rownames(C)), v2 = factor(v2, levels = rev(colnames(C))))]
+  ggplot(L, aes(v1, v2, fill = r)) +
+    geom_tile(colour = "white") +
+    geom_text(aes(label = sprintf("%.2f", r)), size = 2.4) +
+    scale_fill_gradient2(low = COL, mid = "white", high = "#B5442C", limits = c(-1, 1),
+                         oob = scales::squish, name = "r") +
+    labs(x = NULL, y = NULL, title = title,
+         caption = paste0(n_label(C), " ", SRC_NOTE)) +
+    theme_minimal(base_size = 9) +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1), panel.grid = element_blank(),
+          plot.caption = element_text(hjust = 0)) +
+    { k <- length(attr(C, "optional")); n <- nrow(C)
+      if (k) list(geom_vline(xintercept = n - k + 0.5, linetype = "dashed"),   # separates the sub-sample cells
+                  geom_hline(yintercept = k + 0.5, linetype = "dashed")) }
+}
+ 
+# Binned scatter: weighted means of y within weighted quantile bins of x
+binscatter <- function(dt, x, y, w = "population", nbins = 20, log_x = FALSE, log_y = FALSE,
+                       colour_by = NULL) {
+  X <- dt[!is.na(get(x)) & !is.na(get(y)) & !is.na(get(w)), c(x, y, w, colour_by), with = FALSE]
+  setnames(X, c(x, y, w), c("x", "y", "w"))
+  if (log_x) X <- X[x > 0][, x := log(x)]
+  if (log_y) X <- X[y > 0][, y := log(y)]
+  X[, bin := findInterval(x, wq(x, w, seq(0, 1, length.out = nbins + 1)[-c(1, nbins + 1)]),
+                          left.open = TRUE), by = colour_by]
+  B <- X[, .(x = sum(x * w) / sum(w), y = sum(y * w) / sum(w), w = sum(w)), by = c("bin", colour_by)]
+  p <- ggplot(B, aes(x, y)) +
+    labs(x = paste0(if (log_x) "log ", x), y = paste0(if (log_y) "log ", y),
+         caption = paste0(nbins, " population-weighted bins of ", x, ". ", SRC_NOTE)) +
+    theme_minimal(base_size = 9)
+  if (is.null(colour_by)) p + geom_point(aes(size = w), colour = COL) + scale_size_area(guide = "none")
+  else p + geom_point(aes(size = w, colour = factor(get(colour_by)))) +
+    scale_size_area(guide = "none") + labs(colour = colour_by)
+}
 ```
+
+```{r}
+#| label: corr-vars
+#| include: false
+# Edit this list to change the variables of the correlation matrices below
+CORR_VARS <- c("median_income_equiv", "gini", "pct_over65", "pct_spanish", "idl_sale", "idl_rent", "idl_ptr")
+LOG_VARS  <- c("median_income_equiv", "idl_sale", "idl_rent")
+OPT_VARS  <- c("idl_rent", "idl_ptr")   # allowed to be missing (rent is mostly urban)
+```
+
+```{r}
+#| label: fig-corr-national
+#| fig-cap: !expr paste0("Correlations across all districts, ", REF_YEAR, " (population-weighted, log for incomes and prices)")
+#| fig-height: 6
+plot_corr(corr_mat(DR, CORR_VARS, log_vars = LOG_VARS, optional = OPT_VARS))
+```
+
+Housing sale and rent prices are positively correlated with the median income per CU as well as the gini coefficient. We only run the analysis on districts that have information on sale prices and socio-economic elements. For the rent variable we restrain to districts with rental ads in idealista. This matrix is run at the national level and doesn't account for strong spatial concentration of high income and high sale/rent prices in tense urban areas. To account for this we run the same correlation with province then municipal demeaning. This means we look at the correlation between two variables *within* each province or *within* each municipality (whent hey have over 5 districts). 
+
+```{r}
+#| label: fig-corr-province
+#| fig-cap: !expr paste0("Correlations within provinces, ", REF_YEAR, " (province means removed)")
+#| fig-height: 6
+plot_corr(corr_mat(DR, CORR_VARS, log_vars = LOG_VARS, demean_by = "prov", optional = OPT_VARS))
+```
+When demeaning by province meaning when we work inside the province level, the correlation between median income and sale prices slightly falls but stays important. It falls more importantly for rent prices though meaning a significant share of heterogenity in rent prices accross the territory are explained by the province.
+
+```{r}
+#| label: fig-corr-city
+#| fig-cap: !expr paste0("Correlations within municipalities with 5 or more districts, ", REF_YEAR, " (municipality means removed)")
+#| fig-height: 6
+plot_corr(corr_mat(DR[n_dist_mun >= 5], CORR_VARS, log_vars = LOG_VARS, demean_by = "mun", optional = OPT_VARS))
+```
+When looking at the heterogeneity within municipalities, we first must note that we lose many observations because many municipalities don't have enough districts for the analysis to be relevant. In other words, this matrix is essentially about urban districts. In these urban districts, median income of a said district is very correlated its sales and rent prices. 
+
+
+# Regressions
+
+The regressions are all cross-sectional (`r REF_YEAR`), weighted by district population, with standard errors clustered by province. Prices and incomes are in logs, so the coefficient on log income is an **elasticity** (% change in price for a 1% higher income); the coefficient on the Gini is a **semi-elasticity** (×100 = % change in price for one more Gini point). Columns with "Province FE" compare districts *within* the same province. All columns of a table use the same sample of districts. These are correlations, not causal effects: richer households also sort into more expensive districts.
+
+```{r}
+#| label: reg-data
+#| include: false
+REG_CTRL <- c("pct_over65", "pct_spanish", "mean_hh_size", "unemp_benefit")   # demographic controls 
+ 
+reg_sample <- function(dt, y) {
+  R <- dt[get(y) > 0 & median_income_equiv > 0 & net_income_equiv > 0 & !is.na(population)]
+  R[, `:=`(ly = log(get(y)), li = log(median_income_equiv))]
+  R[complete.cases(R[, c("ly", "li", "gini", REG_CTRL, "prov"), with = FALSE])]
+}
+R_SALE <- reg_sample(DR, "idl_sale")
+R_RENT <- reg_sample(DR, "idl_rent")
+ 
+DICT_REG <- c(ly = "log price", li = "log median income (cons. unit)",
+               gini = "Gini",
+              pct_over65 = "% aged 65+", pct_spanish = "% Spanish", mean_hh_size = "Mean household size", unemp_benefit = "Unemployment benefits (% gross income)",
+              prov = "Province", s1 = "Slope: low income", s2 = "Slope: middle income",
+              s3 = "Slope: high income")
+ 
+reg_models <- function(R) {
+  ctrl <- paste(REG_CTRL, collapse = " + ")
+  list(
+    feols(ly ~ li,                                         R, weights = ~population, cluster = ~prov),
+    feols(ly ~ li | prov,                                  R, weights = ~population, cluster = ~prov),
+    feols(ly ~ li + gini | prov,                           R, weights = ~population, cluster = ~prov),
+    feols(as.formula(paste("ly ~ li + gini +", ctrl, "| prov")), R, weights = ~population, cluster = ~prov)
+  )
+}
+reg_table <- function(models, title, label) {
+  cat(etable(models, tex = TRUE, dict = DICT_REG, title = title, label = label,
+             fitstat = ~ n + r2 + wr2, digits = 3, digits.stats = 3,
+             notes = "Weighted by population. Standard errors clustered by province in parentheses."),
+      sep = "\n")
+}
+```
+
+
+```{r}
+#| label: reg-sale
+#| output: asis
+reg_table(reg_models(R_SALE), paste0("Log sale price (EUR/m2) and district characteristics, ", REF_YEAR), "tab:reg-sale")
+```
+
+A district with a 1% higher median income is associated with a 1,7% higher sales price and 1,3% when comparing districts within the same province. Income inequality is also associated with higher prices regardless of the median income but this association diminishes when controlling for socio-demographic characteristics. 
+
+
+```{r}
+#| label: reg-rent
+#| output: asis
+reg_table(reg_models(R_RENT), paste0("Log rent (EUR/m2/month) and district characteristics, ", REF_YEAR), "tab:reg-rent")
+```
+```{r}
+#| label: reg-sale-with-rent-districts
+#| output: asis
+# Régression sur le prix de vente mais dans les districts de la régression de location pour pouvoir mieux 
+# comparer les deux 
+reg_table(reg_models(R_SALE[dist %in% R_RENT$dist]), "Log sale price, rent sample", "tab:reg-sale-rentsample")
+```
+
+# Panel analysis: do prices follow income over time?
+ 
+The cross-section compares rich and poor districts. The panel dimension (`r min(YEARS)`–`r max(YEARS)`) asks a different question: when the income of a district rises, do its prices rise too? Two approaches are used.
+ 
+* **Two-way fixed effects**: each district is compared with itself over time (district fixed effects), net of nation-wide shocks (year fixed effects). The income coefficient is the elasticity of prices to *changes* in district income.
+* **Long differences**: growth of prices and of income between two years, compared across districts of the same province. Less sensitive to year-to-year noise.
+ 
+Choices: median income per consumption unit and Gini only (never imputed by INE); districts with at least 100 inhabitants; weights = average district population over the period (constant over time); standard errors clustered by district. **District boundary changes are ignored at this stage**: a district whose boundaries changed may compare two different territories.
+ 
+```{r}
+#| label: panel-data
+#| include: false
+PAN_MIN_POP <- 100
+LD_YEARS    <- c(2016L, 2023L)   # long-difference years (edit here)
+ 
+P <- D[population >= PAN_MIN_POP & median_income_equiv > 0]
+P[, `:=`(lp = fifelse(idl_sale > 0, log(idl_sale), NA_real_),
+         lr = fifelse(idl_rent > 0, log(idl_rent), NA_real_),
+         li = log(median_income_equiv))]
+P[, w := mean(population, na.rm = TRUE), by = dist]          # constant weight per district
+ 
+DICT_PAN <- c(DICT_REG, lp = "log sale price", lr = "log rent", dist = "District", year = "Year",
+              "l(li,1)" = "log median income, t-1", "l(li,2)" = "log median income, t-2",
+              dli = "Growth of log median income", dgini = "Change in Gini")
+```
+ 
+```{r}
+#| label: reg-panel
+#| output: asis
+pan <- list(
+  feols(lp ~ li               | dist + year,      P, weights = ~w, cluster = ~dist, panel.id = ~dist + year),
+  feols(lp ~ li + gini        | dist + year,      P, weights = ~w, cluster = ~dist, panel.id = ~dist + year),
+  feols(lp ~ li + gini        | dist + prov^year, P, weights = ~w, cluster = ~dist, panel.id = ~dist + year),
+  feols(lp ~ l(li, 0:2) + gini | dist + year,     P, weights = ~w, cluster = ~dist, panel.id = ~dist + year),
+  feols(lr ~ li + gini        | dist + year,      P, weights = ~w, cluster = ~dist, panel.id = ~dist + year)
+)
+cat(etable(pan, tex = TRUE, dict = DICT_PAN, fitstat = ~ n + wr2, digits = 3,
+           title = paste0("Prices and district income over time, ", min(YEARS), "-", max(YEARS),
+                          " (two-way fixed effects)"),
+           label = "tab:reg-panel",
+           notes = paste("Columns 1-4: log sale price; column 5: log rent.",
+                         "Column 3: province-specific year effects. Column 4: income in t, t-1 and t-2.",
+                         "Weighted by average district population; SE clustered by district.")),
+    sep = "\n")
+```
+ 
+
+```{r}
+#| label: ld-data
+#| include: false
+y0 <- LD_YEARS[1]; y1 <- LD_YEARS[2]
+LD <- dcast(P[year %in% LD_YEARS], dist + prov ~ year, value.var = c("lp", "li", "gini", "w"))
+LD[, `:=`(dlp   = get(paste0("lp_", y1))   - get(paste0("lp_", y0)),
+          dli   = get(paste0("li_", y1))   - get(paste0("li_", y0)),
+          dgini = get(paste0("gini_", y1)) - get(paste0("gini_", y0)),
+          wld   = get(paste0("w_", y0)))]
+LD <- LD[complete.cases(LD[, .(dlp, dli, dgini, wld)])]
+```
+
+
+ 
+```{r}
+#| label: reg-ld
+#| output: asis
+ld <- list(feols(dlp ~ dli,                LD, weights = ~wld, cluster = ~prov),
+           feols(dlp ~ dli | prov,         LD, weights = ~wld, cluster = ~prov),
+           feols(dlp ~ dli + dgini | prov, LD, weights = ~wld, cluster = ~prov))
+cat(etable(ld, tex = TRUE, dict = DICT_PAN, fitstat = ~ n + r2 + wr2, digits = 3,
+           title = paste0("Long differences ", y0, "-", y1, ": growth of sale prices and of income"),
+           label = "tab:reg-ld",
+           notes = paste("Dependent variable: change in log sale price.",
+                         "Weighted by district population in", y0, "; SE clustered by province.")),
+    sep = "\n")
+```
+ 
+
+
 
 Ajouter la géométrie à chaque district X année ? et documenter l'évo ? si oui bien rappeler que idealista est basé sur les géo de 2011
