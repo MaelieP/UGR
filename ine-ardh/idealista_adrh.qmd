@@ -16,7 +16,7 @@ execute:
 
 This quarto aims to conduct analyses at the district level comparing socio-demographic characteristics in districts to the housing prices in the district.
 
-The documentation to the ADRH of the INE is availble [here](#0)
+The documentation to the ADRH of the INE is availble [here](https://www.ine.es/dyngs/INEbase/es/operacion.htm?c=Estadistica_C&cid=1254736177088&menu=resultados&secc=1254736195774&idp=1254735976608) 
 
 ```{r}
 #| label: setup
@@ -428,6 +428,10 @@ A district with a 1% higher median income is associated with a 1,7% higher sales
 #| output: asis
 reg_table(reg_models(R_RENT), paste0("Log rent (EUR/m2/month) and district characteristics, ", REF_YEAR), "tab:reg-rent")
 ```
+
+District rent prices are also positively associated with district median income but less so than district sale prices. A district with a 1% higher median income is associated with a 0,9% higher sales price and 0,5% when comparing districts within the same province. 
+A big difference to keep in mind is that rent annuncios in Idealista are very concentrated in urban areas and many non-urban districts have no idealista rent annuncios (hence the 3 800 obs in rent vs. almost 8000 in sales). To ensure a reliable comparison between rent and sale that goes further than this composition effect, we rerun the regression of sale prces ~ median income, restrained to the districts that have rent annuncios : 
+
 ```{r}
 #| label: reg-sale-with-rent-districts
 #| output: asis
@@ -436,81 +440,8 @@ reg_table(reg_models(R_RENT), paste0("Log rent (EUR/m2/month) and district chara
 reg_table(reg_models(R_SALE[dist %in% R_RENT$dist]), "Log sale price, rent sample", "tab:reg-sale-rentsample")
 ```
 
-# Panel analysis: do prices follow income over time?
- 
-The cross-section compares rich and poor districts. The panel dimension (`r min(YEARS)`–`r max(YEARS)`) asks a different question: when the income of a district rises, do its prices rise too? Two approaches are used.
- 
-* **Two-way fixed effects**: each district is compared with itself over time (district fixed effects), net of nation-wide shocks (year fixed effects). The income coefficient is the elasticity of prices to *changes* in district income.
-* **Long differences**: growth of prices and of income between two years, compared across districts of the same province. Less sensitive to year-to-year noise.
- 
-Choices: median income per consumption unit and Gini only (never imputed by INE); districts with at least 100 inhabitants; weights = average district population over the period (constant over time); standard errors clustered by district. **District boundary changes are ignored at this stage**: a district whose boundaries changed may compare two different territories.
- 
-```{r}
-#| label: panel-data
-#| include: false
-PAN_MIN_POP <- 100
-LD_YEARS    <- c(2016L, 2023L)   # long-difference years (edit here)
- 
-P <- D[population >= PAN_MIN_POP & median_income_equiv > 0]
-P[, `:=`(lp = fifelse(idl_sale > 0, log(idl_sale), NA_real_),
-         lr = fifelse(idl_rent > 0, log(idl_rent), NA_real_),
-         li = log(median_income_equiv))]
-P[, w := mean(population, na.rm = TRUE), by = dist]          # constant weight per district
- 
-DICT_PAN <- c(DICT_REG, lp = "log sale price", lr = "log rent", dist = "District", year = "Year",
-              "l(li,1)" = "log median income, t-1", "l(li,2)" = "log median income, t-2",
-              dli = "Growth of log median income", dgini = "Change in Gini")
-```
- 
-```{r}
-#| label: reg-panel
-#| output: asis
-pan <- list(
-  feols(lp ~ li               | dist + year,      P, weights = ~w, cluster = ~dist, panel.id = ~dist + year),
-  feols(lp ~ li + gini        | dist + year,      P, weights = ~w, cluster = ~dist, panel.id = ~dist + year),
-  feols(lp ~ li + gini        | dist + prov^year, P, weights = ~w, cluster = ~dist, panel.id = ~dist + year),
-  feols(lp ~ l(li, 0:2) + gini | dist + year,     P, weights = ~w, cluster = ~dist, panel.id = ~dist + year),
-  feols(lr ~ li + gini        | dist + year,      P, weights = ~w, cluster = ~dist, panel.id = ~dist + year)
-)
-cat(etable(pan, tex = TRUE, dict = DICT_PAN, fitstat = ~ n + wr2, digits = 3,
-           title = paste0("Prices and district income over time, ", min(YEARS), "-", max(YEARS),
-                          " (two-way fixed effects)"),
-           label = "tab:reg-panel",
-           notes = paste("Columns 1-4: log sale price; column 5: log rent.",
-                         "Column 3: province-specific year effects. Column 4: income in t, t-1 and t-2.",
-                         "Weighted by average district population; SE clustered by district.")),
-    sep = "\n")
-```
- 
+The difference between the coefficients in the sales and rents regression is essentially due to inherent differences and not to the composition effects of the number of districts. Perhaps because even though fewer ditricts have rent anuncios, they do correspond to a much higher percentage of the entire population. 
 
-```{r}
-#| label: ld-data
-#| include: false
-y0 <- LD_YEARS[1]; y1 <- LD_YEARS[2]
-LD <- dcast(P[year %in% LD_YEARS], dist + prov ~ year, value.var = c("lp", "li", "gini", "w"))
-LD[, `:=`(dlp   = get(paste0("lp_", y1))   - get(paste0("lp_", y0)),
-          dli   = get(paste0("li_", y1))   - get(paste0("li_", y0)),
-          dgini = get(paste0("gini_", y1)) - get(paste0("gini_", y0)),
-          wld   = get(paste0("w_", y0)))]
-LD <- LD[complete.cases(LD[, .(dlp, dli, dgini, wld)])]
-```
-
-
- 
-```{r}
-#| label: reg-ld
-#| output: asis
-ld <- list(feols(dlp ~ dli,                LD, weights = ~wld, cluster = ~prov),
-           feols(dlp ~ dli | prov,         LD, weights = ~wld, cluster = ~prov),
-           feols(dlp ~ dli + dgini | prov, LD, weights = ~wld, cluster = ~prov))
-cat(etable(ld, tex = TRUE, dict = DICT_PAN, fitstat = ~ n + r2 + wr2, digits = 3,
-           title = paste0("Long differences ", y0, "-", y1, ": growth of sale prices and of income"),
-           label = "tab:reg-ld",
-           notes = paste("Dependent variable: change in log sale price.",
-                         "Weighted by district population in", y0, "; SE clustered by province.")),
-    sep = "\n")
-```
- 
 
 
 
