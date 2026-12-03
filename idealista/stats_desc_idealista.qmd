@@ -1,0 +1,252 @@
+---
+title: "Maps idealista"
+author: "Maëlie"
+execute:
+  echo: false
+  warning: false
+  message: false
+format:
+  pdf:
+    toc: false
+    number-sections: false
+    colorlinks: true
+---
+
+## Idealista data exploration
+
+```{r packages}
+
+library(aws.s3)
+library(arrow)
+library(readr)
+library(shiny)
+library(leaflet)
+library(dplyr)
+library(sf)
+library(stringr)
+library(purrr)
+library(tools)
+library(mapSpain)
+library(kableExtra)
+library(ggplot2)
+library(classInt)
+library(ineAtlas)
+library(cartogram)
+```
+
+```{r}
+
+# ---- 0. Paramètres ----------------------------------------------------------
+bucket  <- "mperier"   
+
+bkt <- arrow::s3_bucket("mperier", endpoint_override = Sys.getenv("AWS_S3_ENDPOINT"))
+source("~/work/UGR/idealista/id_panel.R")              # load_idealista(), apply_thresholds()
+ 
+GEO_YEARS <- 2015:2025                                  # années disponibles dans get_tract_geom()
+CACHE_DIR <- "~/work/UGR/geo_cache"
+ATLAS_CACHE <- "~/work/UGR/adrh_cache"
+dir.create(CACHE_DIR, showWarnings = FALSE, recursive = TRUE)
+ 
+CRS_M     <- 25830   # ETRS89 / UTM 30N (mètres), pour fusionner et simplifier
+SIMPL_M   <- 30      # tolérance de simplification (m) : allège la carte, invisible à l'échelle nationale
+ 
+MAP_YEAR  <- 2024L   # année des prix cartographiés
+MIN_Q <- 2L; MIN_ADS <- 6L                              # seuils de fiabilité Idealista
+ 
+# ---- 1. Contours des districts par année (avec cache) -----------------------
+pad10 <- function(x) { x <- as.character(x); ifelse(nchar(x) == 9, paste0("0", x), x) }
+ 
+build_districts <- function(year) {
+  f <- file.path(CACHE_DIR, paste0("districts_", year, ".gpkg"))
+  if (file.exists(f)) return(st_read(f, quiet = TRUE))
+  message("Construction des districts ", year, " ...")
+  sec <- get_tract_geom(year, cache_dir = ATLAS_CACHE) |>
+    st_make_valid() |>
+    st_transform(CRS_M) |>
+    mutate(dist = substr(pad10(tract_code), 1, 7))
+  d <- sec |>
+    group_by(dist) |>
+    summarise(municipality = first(municipality), province = first(province),
+              n_sec = n(), .groups = "drop") |>          # fusion des sections
+    st_make_valid() |>
+    st_simplify(dTolerance = SIMPL_M, preserveTopology = TRUE) |>
+    mutate(geo_year = year)
+  st_write(d, f, quiet = TRUE)
+  d
+}
+ 
+GEO <- lapply(setNames(GEO_YEARS, GEO_YEARS), build_districts)   
+```
+
+```{r}
+
+# ---- 2. Quel découpage correspond aux codes Idealista ? ---------------------
+IDY <- apply_thresholds(load_idealista(bkt), min_q = MIN_Q, min_ads = MIN_ADS)
+codes_idl <- unique(IDY[!is.na(sale), dist])
+ 
+match_tab <- rbindlist(lapply(names(GEO), function(y) {
+  g <- GEO[[y]]$dist
+  data.table(geo_year       = as.integer(y),
+             n_districts    = length(g),
+             pct_idl_in_geo = round(100 * mean(codes_idl %in% g), 1),   # codes Idealista retrouvés
+             pct_geo_in_idl = round(100 * mean(g %in% codes_idl), 1))   # districts couverts par Idealista
+}))
+print(match_tab)
+# -> Si un découpage atteint ~100 % pour pct_idl_in_geo, c'est (presque) celui d'Idealista.
+
+```
+```{r}
+#| label: tbl-idealista-overview
+#| tbl-cap: "Idealista district-level data by year"
+MIN_LIST <- 10   # minimum listings in the year (sum of quarterly stocks)
+
+wq    <- function(x, w, p = .5) { ok <- !is.na(x) & !is.na(w) & w > 0; o <- order(x[ok])
+                                  x[ok][o][which(cumsum(w[ok][o]) / sum(w[ok]) >= p)[1L]] }
+wmean <- function(x, w) { ok <- !is.na(x) & !is.na(w) & w > 0; sum(x[ok] * w[ok]) / sum(w[ok]) }
+
+IDY <- load_idealista(bkt)   # raw prices (2023 EUR), no reliability threshold
+
+OVW <- IDY[, .(
+  n_dist    = .N,
+  n_sale_ok = sum(n_sale >= MIN_LIST, na.rm = TRUE),
+  n_rent_ok = sum(n_rent >= MIN_LIST, na.rm = TRUE),
+  sale_med  = wq(sale, n_sale),    sale_mean = wmean(sale, n_sale),
+  rent_med  = wq(rent, n_rent),    rent_mean = wmean(rent, n_rent)
+), by = year][order(year)]
+
+# "n (x.x %)" : number of districts and share of all districts of the year
+n_pct <- function(n, tot) sprintf("%d (%.1f %%)", n, 100 * n / tot)
+OVW[, `:=`(n_sale_ok = n_pct(n_sale_ok, n_dist),
+           n_rent_ok = n_pct(n_rent_ok, n_dist))]
+
+kbl(OVW, booktabs = TRUE, digits = c(0, 0, 0, 0, 0, 0, 2, 2),
+    align = c("l", rep("r", 7)),
+    col.names = c("Year", "Districts", "Sale", "Rent", "Median", "Mean", "Median", "Mean")) |>
+  add_header_above(c(" " = 2, "Districts with 10+ listings" = 2,
+                     "Sale price (EUR/m²)" = 2, "Rent (EUR/m²/month)" = 2)) |>
+  footnote(general = c(
+    paste0("Listings: sum of quarterly stocks of active listings in the year (", MIN_LIST,
+           " or more). In parentheses: share of all districts of the year."),
+    "Prices in 2023 euros; median and mean across districts weighted by the number of listings, no reliability threshold.",
+    "Source: Idealista; own calculations."),
+    general_title = "", threeparttable = TRUE) |>
+  kable_styling(latex_options = c("hold_position", "scale_down"), font_size = 9)
+```
+
+### Maps 
+```{r}
+
+# ---- 3. Jointure prix x contours --------------------------------------------
+# Par défaut : contours de l'année des prix (2015 pour les années antérieures).
+# Pour utiliser un découpage unique (celui qui correspond le mieux à Idealista),
+# remplacer geo_year_for() par une constante.
+geo_year_for <- function(y) min(max(y, min(GEO_YEARS)), max(GEO_YEARS))
+ 
+map_data <- function(yr) {
+  g <- GEO[[as.character(geo_year_for(yr))]]
+  p <- IDY[year == yr, .(dist, sale, rent, n_sale, n_rent)]   # yr : argument ; year : colonne de IDY
+  m <- left_join(g, p, by = "dist")
+  cat(yr, ": ", sum(!is.na(m$sale)), " districts avec un prix de vente sur ", nrow(m),
+      " (", sum(!p$dist %in% g$dist), " codes Idealista sans contour)\n", sep = "")
+  m
+}
+ 
+
+# Canaries rapprochées de la péninsule : décalage (en degrés) des provinces 35 et 38
+CAN_SHIFT <- c(8, 6)   # (longitude, latitude) ; à ajuster si les îles touchent l'Andalousie ou le Maroc
+is_can <- function(x) substr(x$dist, 1, 2) %in% c("35", "38")
+ 
+move_canarias <- function(x, shift = CAN_SHIFT) {
+  x <- st_transform(x, 4258)
+  g <- st_geometry(x); can <- is_can(x)
+  moved <- g[can] + shift                  # translation des géométries
+  st_crs(moved) <- st_crs(4258)
+  g[can] <- moved
+  st_geometry(x) <- g
+  x
+}
+ 
+# Cadre autour des Canaries déplacées
+can_box <- function(x, pad = 0.3) {
+  b <- st_bbox(x[is_can(x), ])
+  st_as_sfc(st_bbox(c(xmin = b[["xmin"]] - pad, ymin = b[["ymin"]] - pad,
+                      xmax = b[["xmax"]] + pad, ymax = b[["ymax"]] + pad), crs = st_crs(x)))
+}
+
+
+# Classes de prix par quantiles (lisibles malgré la forte asymétrie des prix)
+price_classes <- function(x, n = 7) {
+  br <- unique(quantile(x, probs = seq(0, 1, length.out = n + 1), na.rm = TRUE))
+  lab <- paste0(format(round(head(br, -1), -1), big.mark = ","), "–",
+                format(round(br[-1], -1), big.mark = ","))
+  cut(x, breaks = br, labels = lab, include.lowest = TRUE)
+}
+
+```
+
+
+```{r}
+
+# ---- 4. Carte : Espagne entière ---------------------------------------------
+M <- map_data(MAP_YEAR) |> move_canarias()
+M$sale_cl <- price_classes(M$sale)
+
+p_es <- ggplot(M) +
+  geom_sf(aes(fill = sale_cl), colour = NA) +
+  scale_fill_brewer(palette = "YlOrRd", na.value = "grey85", na.translate = TRUE, drop = FALSE,
+                    name = "EUR/m²", labels = function(x) ifelse(is.na(x), "No data", x)) +
+  labs(title = paste0("Sale price per m² by district, ", MAP_YEAR),
+       caption = paste0("Districts with at least ", MIN_Q, " quarters with a price and ", MIN_ADS,
+                        " ads in the year; grey: no reliable price. ",
+                        "Sources: Idealista; INE district boundaries (via ineAtlas); own calculations.")) +
+  theme_void(base_size = 8) +
+  theme(legend.position          = "inside",
+        legend.position.inside   = c(0.93, 0.28),          # en bas à droite, dans la mer
+        legend.key.size          = unit(0.32, "cm"),
+        legend.title             = element_text(size = 7, face = "bold"),
+        legend.text              = element_text(size = 6.5),
+        plot.title               = element_text(size = 10, face = "bold"),
+        plot.caption             = element_text(size = 6, hjust = 0, colour = "grey30"),
+        plot.margin              = margin(4, 4, 4, 4))
+p_es <- p_es + geom_sf(data = can_box(M), fill = NA, colour = "grey50", linewidth = 0.3)
+print(p_es)
+#ggsave(file.path(CACHE_DIR, paste0("map_sale_", MAP_YEAR, ".png")), p_es, width = 8, height = 6.5, dpi = 300)
+
+
+```
+
+```{r}
+
+
+C <- map_data(2024) |>
+  move_canarias() |>
+  st_transform(3035) |>                       # projection en mètres, nécessaire pour le calcul
+  filter(!is.na(sale), n_sale > 0)            # districts avec un prix fiable
+C$sale_cl <- price_classes(C$sale)
+
+dor <- cartogram_dorling(C, weight = "n_sale", k = 0.4, itermax = 50)   # k : taille des cercles
+
+ggplot(dor) +
+  geom_sf(aes(fill = sale_cl), colour = "white", linewidth = 0.05) +
+  scale_fill_brewer(palette = "YlOrRd", name = "EUR/m²") +
+  labs(title = "Sale price per m², 2024, circle area proportional to the number of listings",
+       caption = "Dorling cartogram. Sources: Idealista; INE district boundaries (via ineAtlas); own calculations.") +
+  theme_void(base_size = 8) +
+  theme(legend.position = "inside", legend.position.inside = c(0.93, 0.28),
+        legend.key.size = unit(0.32, "cm"), plot.caption = element_text(size = 6, hjust = 0))
+
+
+
+```
+
+```{r}
+pts <- st_point_on_surface(C)                 # un point à l'intérieur de chaque district
+ggplot() +
+  geom_sf(data = st_transform(move_canarias(map_data(2024)), 3035), fill = "grey92", colour = NA) +
+  geom_sf(data = pts[order(-pts$n_sale), ], aes(size = n_sale, colour = sale_cl), alpha = 0.7) +
+  scale_size_area(max_size = 6, name = "Ads", labels = scales::label_comma()) +
+  scale_colour_brewer(palette = "YlOrRd", name = "EUR/m²") +
+  theme_void(base_size = 8)
+
+```
+
