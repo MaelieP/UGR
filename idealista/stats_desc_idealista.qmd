@@ -110,8 +110,8 @@ OVW <- IDY[, .(
   n_dist    = .N,
   n_sale_ok = sum(n_sale >= MIN_LIST, na.rm = TRUE),
   n_rent_ok = sum(n_rent >= MIN_LIST, na.rm = TRUE),
-  sale_med  = wq(sale, n_sale),    sale_mean = wmean(sale, n_sale),
-  rent_med  = wq(rent, n_rent),    rent_mean = wmean(rent, n_rent)
+  sale_med  = wq(sale, n_sale),   
+  rent_med  = wq(rent, n_rent)
 ), by = year][order(year)]
 
 # "n (x.x %)" : number of districts and share of all districts of the year
@@ -119,15 +119,14 @@ n_pct <- function(n, tot) sprintf("%d (%.1f %%)", n, 100 * n / tot)
 OVW[, `:=`(n_sale_ok = n_pct(n_sale_ok, n_dist),
            n_rent_ok = n_pct(n_rent_ok, n_dist))]
 
-kbl(OVW, booktabs = TRUE, digits = c(0, 0, 0, 0, 0, 0, 2, 2),
-    align = c("l", rep("r", 7)),
-    col.names = c("Year", "Districts", "Sale", "Rent", "Median", "Mean", "Median", "Mean")) |>
-  add_header_above(c(" " = 2, "Districts with 10+ listings" = 2,
-                     "Sale price (EUR/m²)" = 2, "Rent (EUR/m²/month)" = 2)) |>
+kbl(OVW, booktabs = TRUE, digits = c(0, 0, 0, 0, 0, 2),
+    align = c("l", rep("r", 5)),
+    col.names = c("Year", "Districts", "Sale", "Rent", "Sale (EUR/m²)", "Rent (EUR/m²/month)")) |>
+  add_header_above(c(" " = 2, "Districts with 10+ listings" = 2, "Median price" = 2)) |>
   footnote(general = c(
     paste0("Listings: sum of quarterly stocks of active listings in the year (", MIN_LIST,
            " or more). In parentheses: share of all districts of the year."),
-    "Prices in 2023 euros; median and mean across districts weighted by the number of listings, no reliability threshold.",
+    "Prices in 2023 euros; median across districts weighted by the number of listings, no reliability threshold.",
     "Source: Idealista; own calculations."),
     general_title = "", threeparttable = TRUE) |>
   kable_styling(latex_options = c("hold_position", "scale_down"), font_size = 9)

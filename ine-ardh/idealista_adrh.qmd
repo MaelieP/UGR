@@ -210,14 +210,18 @@ kbl(COV, booktabs = TRUE, digits = c(0, 0, 1, 1, 1, 1), format.args = FMT,
 #| label: desc-fun
 #| include: false
 # Weighted descriptive table for any set of variables
-desc_table <- function(dt, vars, w = "population") {
-  ww <- if (is.null(w)) rep(1, nrow(dt)) else dt[[w]]
+# Weight used for each variable (default: population)
+W_MAP <- c(idl_sale = "idl_n_sale", idl_rent = "idl_n_rent")
+wvar  <- function(v) if (v %in% names(W_MAP)) W_MAP[[v]] else "population"
+desc_table <- function(dt, vars) {
   rbindlist(lapply(vars, function(v) {
-    x <- dt[[v]]; q <- wq(x, ww, c(.1, .5, .9))
-    data.table(variable = v, N = sum(!is.na(x) & !is.na(ww)), mean = wmean(x, ww), sd = wsd(x, ww),
-               p10 = q[1], p50 = q[2], p90 = q[3])
+    x <- dt[[v]]; ww <- dt[[wvar(v)]]; q <- wq(x, ww, c(.1, .5, .9))
+    data.table(variable = v, weight = wvar(v), N = sum(!is.na(x) & !is.na(ww)),
+               mean = wmean(x, ww), sd = wsd(x, ww), p10 = q[1], p50 = q[2], p90 = q[3])
   }))
 }
+
+
 DESC_VARS <- c("net_income_pc", "net_income_equiv", "median_income_equiv", "gross_income_pc",
                "gini", "p80p20", DEM_VARS, IDL_VARS)
 ```
@@ -225,18 +229,37 @@ DESC_VARS <- c("net_income_pc", "net_income_equiv", "median_income_equiv", "gros
 ```{r}
 #| label: fig-evol
 #| fig-cap: "Population-weighted median across districts, index 2015 = 100 (2023 euros)"
-EVOL_VARS <- c("median_income_equiv", "net_income_pc", "idl_sale", "idl_rent")
-EV <- melt(D[, lapply(.SD, function(x) wq(x, population, .5)), by = year, .SDcols = EVOL_VARS],
-           id.vars = "year", variable.name = "variable", value.name = "median")
-EV[, index := 100 * median / median[year == min(YEARS)], by = variable]
- 
-ggplot(EV, aes(year, index, colour = variable)) +
+EVOL_VARS <- c("median_income_equiv", "idl_sale", "idl_rent")
+EVOL_COL  <- c(median_income_equiv = "#2C5F8A",   # bleu de la matrice : ressort
+               idl_sale            = "#B5442C",   # rouge de la matrice
+               idl_rent            = "#E39A6F")   # même famille, plus clair
+EVOL_LAB  <- c(median_income_equiv = "Median income", idl_sale = "Sale price", idl_rent = "Rent")
+
+EV <- rbindlist(lapply(EVOL_VARS, function(v)
+  D[, .(variable = v,
+        Mean   = wmean(get(v), get(wvar(v))),
+        Median = wq(get(v), get(wvar(v)), .5)), by = year]))
+EV <- melt(EV, id.vars = c("year", "variable"), variable.name = "stat", value.name = "value")
+EV[, index := 100 * value / value[year == min(YEARS)], by = .(variable, stat)]
+EV[, variable := factor(variable, levels = EVOL_VARS)]
+
+ggplot(EV, aes(year, index, colour = variable, linetype = stat)) +
   geom_hline(yintercept = 100, colour = "grey60", linewidth = 0.3) +
-  geom_line(linewidth = 0.8) + geom_point(size = 1.2) +
+  geom_line(linewidth = 0.9) + geom_point(size = 1.4) +
   scale_x_continuous(breaks = YEARS) +
-  labs(x = NULL, y = paste0("Index (", min(YEARS), " = 100)"), colour = NULL,
-       caption = paste("Idealista prices: districts above the reliability thresholds only.", SRC_NOTE, sep = "\n")) +
-  theme_minimal(base_size = 9) + theme(legend.position = "bottom")
+  scale_colour_manual(values = EVOL_COL, labels = EVOL_LAB, name = NULL) +
+  scale_linetype_manual(values = c(Mean = "solid", Median = "dashed"), name = NULL) +
+  labs(x = NULL, y = paste0("Index (", min(YEARS), " = 100)"),
+       caption = paste("Solid: weighted mean across districts; dashed: weighted median across districts.",
+                       "Income weighted by population, Idealista prices by the number of listings; 2023 euros.",
+                       "Idealista prices: districts above the reliability thresholds only.",
+                       SRC_NOTE, sep = "\n")) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom", legend.box = "vertical",
+        axis.text = element_text(colour = "black"),
+        panel.grid.minor = element_blank(),
+        plot.caption = element_text(hjust = 0, size = 7, colour = "grey30"),
+        plot.caption.position = "plot")
 ```
 
 # Correlations
@@ -300,22 +323,38 @@ n_label <- function(C) {
     })
 }
  
-plot_corr <- function(C, title = NULL) {
+plot_corr <- function(C, title = NULL, base = 14, labels = NULL, wrap_lab = 14, wrap = 120) {
+  vars <- rownames(C); n <- length(vars)
+  nice <- function(v) if (is.null(labels)) v else ifelse(v %in% names(labels), labels[v], v)
+  lab  <- function(v) vapply(nice(v), function(x) paste(strwrap(x, wrap_lab), collapse = "\n"), "")
   L <- as.data.table(as.table(C)); setnames(L, c("v1", "v2", "r"))
-  L[, `:=`(v1 = factor(v1, levels = rownames(C)), v2 = factor(v2, levels = rev(colnames(C))))]
+  L[, `:=`(i = match(v1, vars), j = match(v2, vars))]
+  L <- L[i < j]                                               # column variable before row variable
+  L[, `:=`(v1 = factor(v1, levels = vars[-n]),                # x: all but the last variable
+           v2 = factor(v2, levels = rev(vars[-1])))]          # y: all but the first, first row at the top
+  k <- length(attr(C, "optional"))
+  cap <- paste0(n_label(C), " ", SRC_NOTE)
+  for (v in attr(C, "optional")) cap <- gsub(v, nice(v), cap, fixed = TRUE)   # readable names in the note
   ggplot(L, aes(v1, v2, fill = r)) +
     geom_tile(colour = "white") +
-    geom_text(aes(label = sprintf("%.2f", r)), size = 2.4) +
+    geom_text(aes(label = sprintf("%.2f", r)), size = base / 3.2) +   # ~ same size as axis text
     scale_fill_gradient2(low = COL, mid = "white", high = "#B5442C", limits = c(-1, 1),
-                         oob = scales::squish, name = "r") +
+                         breaks = c(-1, -0.5, 0, 0.5, 1), oob = scales::squish, name = "r") +
+    scale_x_discrete(labels = lab) + scale_y_discrete(labels = lab) +
+    coord_fixed() +                                           # square cells
+    guides(fill = guide_colourbar(barheight = unit(base * 0.6, "pt") * 12,
+                                  barwidth  = unit(base * 0.6, "pt"))) +
     labs(x = NULL, y = NULL, title = title,
-         caption = paste0(n_label(C), " ", SRC_NOTE)) +
-    theme_minimal(base_size = 9) +
-    theme(axis.text.x = element_text(angle = 45, hjust = 1), panel.grid = element_blank(),
-          plot.caption = element_text(hjust = 0)) +
-    { k <- length(attr(C, "optional")); n <- nrow(C)
-      if (k) list(geom_vline(xintercept = n - k + 0.5, linetype = "dashed"),   # separates the sub-sample cells
-                  geom_hline(yintercept = k + 0.5, linetype = "dashed")) }
+         caption = paste(strwrap(cap, width = wrap), collapse = "\n")) +
+    theme_minimal(base_size = base) +
+    theme(axis.text.x  = element_text(colour = "black", vjust = 1, lineheight = 0.9),
+          axis.text.y  = element_text(colour = "black", lineheight = 0.9),
+          panel.grid   = element_blank(),
+          plot.caption = element_text(hjust = 0, size = base * 0.6, colour = "grey30"),
+          plot.caption.position = "plot") +
+    # dashed lines around the cells computed on the sub-sample (optional variables, placed last)
+    { if (k) list(geom_hline(yintercept = k + 0.5, linetype = "dashed"),
+                  if (k > 1) geom_vline(xintercept = n - k + 0.5, linetype = "dashed")) }
 }
  
 # Binned scatter: weighted means of y within weighted quantile bins of x
@@ -342,16 +381,20 @@ binscatter <- function(dt, x, y, w = "population", nbins = 20, log_x = FALSE, lo
 #| label: corr-vars
 #| include: false
 # Edit this list to change the variables of the correlation matrices below
-CORR_VARS <- c("median_income_equiv", "gini", "pct_over65", "pct_spanish", "idl_sale", "idl_rent", "idl_ptr")
+CORR_VARS <- c("median_income_equiv", "gini", "pct_over65", "unemp_benefit", "idl_sale", "idl_rent")
 LOG_VARS  <- c("median_income_equiv", "idl_sale", "idl_rent")
-OPT_VARS  <- c("idl_rent", "idl_ptr")   # allowed to be missing (rent is mostly urban)
+OPT_VARS  <- c("idl_rent")   # allowed to be missing (rent is mostly urban)
 ```
 
 ```{r}
 #| label: fig-corr-national
 #| fig-cap: !expr paste0("Correlations across all districts, ", REF_YEAR, " (population-weighted, log for incomes and prices)")
 #| fig-height: 6
-plot_corr(corr_mat(DR, CORR_VARS, log_vars = LOG_VARS, optional = OPT_VARS))
+plot_corr(corr_mat(DR, CORR_VARS, log_vars = LOG_VARS, optional = OPT_VARS),
+          base = 18, wrap = 90,
+          labels = c(median_income_equiv = "Median income", gini = "Gini",
+                     pct_over65 = "% aged 65+", unemp_benefit = "Unemp. benefits",
+                     idl_sale = "Sale price", idl_rent = "Rent"))
 ```
 
 Housing sale and rent prices are positively correlated with the median income per CU as well as the gini coefficient. We only run the analysis on districts that have information on sale prices and socio-economic elements. For the rent variable we restrain to districts with rental ads in idealista. This matrix is run at the national level and doesn't account for strong spatial concentration of high income and high sale/rent prices in tense urban areas. To account for this we run the same correlation with province then municipal demeaning. This means we look at the correlation between two variables *within* each province or *within* each municipality (whent hey have over 5 districts). 
